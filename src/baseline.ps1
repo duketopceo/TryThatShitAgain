@@ -86,7 +86,7 @@ function Test-ReparsePath {
 }
 
 function Get-VersionToken {
-    param([string]$RootPath, [bool]$IsFile, [string]$VersionHint)
+    param([string]$RootPath, [bool]$IsFile, [string]$VersionHint, [ref]$ReadFailed)
     if (-not [string]::IsNullOrWhiteSpace($VersionHint)) { return $VersionHint }
     $probe = $(if ($IsFile) { Split-Path -Parent $RootPath } else { $RootPath })
     if ([string]::IsNullOrWhiteSpace($probe)) { return $null }
@@ -101,7 +101,10 @@ function Get-VersionToken {
                     return [string]$json.version
                 }
             }
-            catch { }
+            catch {
+                if ($ReadFailed) { $ReadFailed.Value = $true }
+                return $null
+            }
         }
     }
     $exe = $(if ($IsFile) { $RootPath } else { $null })

@@ -194,10 +194,43 @@ function Invoke-WatchScan {
                 if (-not $keep) { $stale += $existingKey }
             }
             foreach ($existingKey in $stale) { [void]$paths.Remove($existingKey) }
+            $storedToken = $null
+            $changedAt = $null
+            $windowStart = $null
+            $previousScan = $null
+            if ($null -ne $existing) {
+                $existingNames = @($existing.PSObject.Properties.Name)
+                if ($existingNames -contains 'versionToken') { $storedToken = [string]$existing.versionToken }
+                if ($existingNames -contains 'versionChangedAt' -and $existing.versionChangedAt) {
+                    if ($existing.versionChangedAt -is [datetime]) { $changedAt = $existing.versionChangedAt.ToUniversalTime().ToString('o') }
+                    else { $changedAt = [datetimeoffset]::Parse([string]$existing.versionChangedAt).UtcDateTime.ToString('o') }
+                }
+                if ($existingNames -contains 'versionWindowStart' -and $existing.versionWindowStart) {
+                    if ($existing.versionWindowStart -is [datetime]) { $windowStart = $existing.versionWindowStart.ToUniversalTime().ToString('o') }
+                    else { $windowStart = [datetimeoffset]::Parse([string]$existing.versionWindowStart).UtcDateTime.ToString('o') }
+                }
+                if ($existingNames -contains 'scannedAt' -and $existing.scannedAt) {
+                    if ($existing.scannedAt -is [datetime]) { $previousScan = $existing.scannedAt.ToUniversalTime().ToString('o') }
+                    else { $previousScan = [datetimeoffset]::Parse([string]$existing.scannedAt).UtcDateTime.ToString('o') }
+                }
+            }
+            $readFailed = $false
+            $token = Get-VersionToken -RootPath $root.Path -IsFile $root.IsFile -VersionHint $root.VersionHint -ReadFailed ([ref]$readFailed)
+            $scannedAt = (Get-Date).ToUniversalTime().ToString('o')
+            if (-not $readFailed -and -not $firstRootScan -and -not [string]::IsNullOrWhiteSpace($token) -and -not [string]::IsNullOrWhiteSpace($storedToken) -and $token -ne $storedToken) {
+                $changedAt = $scannedAt
+                $windowStart = $previousScan
+            }
+            if ($readFailed) { $token = $storedToken }
             $doc = [ordered]@{
                 id = $root.Id
                 product = $root.Product
-                versionToken = (Get-VersionToken -RootPath $root.Path -IsFile $root.IsFile -VersionHint $root.VersionHint)
+                versionToken = $token
+                versionChangedAt = $changedAt
+                versionWindowStart = $windowStart
+                scannedAt = $scannedAt
+                rootPath = $root.Path
+                rootIsFile = [bool]$root.IsFile
                 paths = $paths
             }
             if (-not (Write-BaselineFile -Path $baselinePath -Document $doc -ExpectedIdentity $identity)) {

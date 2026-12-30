@@ -1,0 +1,1 @@
+<Event><System><EventID>4663</EventID><TimeCreated SystemTime="2026-12-30T12:30:00.0000000Z"/></System><EventData><Data Name="ObjectType">Key</Data><Data Name="ObjectName">\REGISTRY\MACHINE\SOFTWARE\Microsoft\Cryptography</Data><Data Name="AccessMask">0x1</Data><Data Name="ProcessName">C:\apps\claude.exe</Data><Data Name="ProcessId">4242</Data></EventData></Event>
