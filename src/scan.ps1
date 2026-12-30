@@ -62,13 +62,34 @@ function Add-ClassifiedOutcome {
     return 0
 }
 
+function Start-DefaultWatchToast {
+    param($Note)
+    $literals = @()
+    if ($Note.PSObject.Properties.Name -contains 'literals' -and $null -ne $Note.literals) { $literals = @($Note.literals) }
+    $xml = New-WatchToastXml -Product ([string]$Note.product) -Path ([string]$Note.path) -Literals $literals
+    $file = Join-Path ([IO.Path]::GetTempPath()) ("caw-toast-" + [guid]::NewGuid().ToString('n') + '.xml')
+    [IO.File]::WriteAllText($file, $xml)
+    try {
+        $helper = Join-Path $PSScriptRoot 'toast.ps1'
+        $start = Get-WatchToastProcessStart -XmlPath $file -HelperPath $helper
+        $proc = Start-Process -FilePath $start.FileName -ArgumentList $start.Arguments -Wait -PassThru -WindowStyle Hidden
+        return $proc.ExitCode
+    }
+    finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-WatchScan {
     param(
         [string]$StoreRoot,
         $Catalog,
         [hashtable]$Appx,
         [string]$NpmRoot,
-        [hashtable]$PathOverrides
+        [hashtable]$PathOverrides,
+        $ToastLauncher,
+        [string]$ProgramsDirectory,
+        $ProcessElevated
     )
     $store = Initialize-WatchStore $StoreRoot
     $roots = Resolve-WatchCatalog -Catalog $Catalog -Appx $Appx -NpmRoot $NpmRoot -PathOverrides $PathOverrides
@@ -186,6 +207,18 @@ function Invoke-WatchScan {
             foreach ($note in $pending) { Add-WatchNote -StoreRoot $store -Record $note }
             $rows += @{ id = $root.Id; product = $root.Product; root = $root.RootName; status = 'baselined'; files = @($inventory.Files).Count }
         }
+        $elevated = $false
+        if ($null -eq $ProcessElevated) {
+            $current = [Security.Principal.WindowsIdentity]::GetCurrent()
+            $elevated = ([Security.Principal.WindowsPrincipal]::new($current)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        }
+        else { $elevated = [bool]$ProcessElevated }
+        $programs = $ProgramsDirectory
+        if ([string]::IsNullOrWhiteSpace($programs)) { $programs = [Environment]::GetFolderPath('Programs') }
+        $launcher = $ToastLauncher
+        if ($null -eq $launcher) { $launcher = (Get-Item function:Start-DefaultWatchToast).ScriptBlock }
+        $watchPaths = @($roots | Where-Object { $_.Status -eq 'resolved' -and -not [string]::IsNullOrWhiteSpace([string]$_.Path) } | ForEach-Object { [string]$_.Path })
+        Invoke-WatchHitToasts -StoreRoot $store -WatchRoots $watchPaths -ProgramsDirectory $programs -Launcher $launcher -Elevated:$elevated
         Add-WatchNote -StoreRoot $store -Record @{
             type = 'status'
             time = (Get-Date).ToString('o')

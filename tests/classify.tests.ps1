@@ -62,7 +62,7 @@ function Invoke-PathScan {
     $catalog = @([pscustomobject]@{
         Id = $Id; Product = $Product; RootName = $RootName; Class = 'strict'; Kind = 'path'; Path = $Path
     })
-    Invoke-WatchScan -StoreRoot $Store -Catalog $catalog -Appx @{} -NpmRoot $Store | Out-Null
+    Invoke-WatchScan -StoreRoot $Store -Catalog $catalog -Appx @{} -NpmRoot $Store -ToastLauncher { param($Note) return 0 } -ProgramsDirectory $Store -ProcessElevated $false | Out-Null
 }
 
 $script:TestCount++
