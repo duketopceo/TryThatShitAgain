@@ -152,6 +152,21 @@ function Write-BaselineFile {
     return $true
 }
 
+function ConvertTo-ExtendedPath {
+    param([string]$Path)
+    $full = [IO.Path]::GetFullPath($Path)
+    if ($full.StartsWith('\\?\')) { return $full }
+    if ($full.StartsWith('\\')) { return '\\?\UNC\' + $full.Substring(2) }
+    return '\\?\' + $full
+}
+
+function ConvertFrom-ExtendedPath {
+    param([string]$Path)
+    if ($Path.StartsWith('\\?\UNC\')) { return '\\' + $Path.Substring(8) }
+    if ($Path.StartsWith('\\?\')) { return $Path.Substring(4) }
+    return $Path
+}
+
 function Get-Inventory {
     param([string]$RootPath, [bool]$IsFile)
     if ($IsFile) {
@@ -164,14 +179,14 @@ function Get-Inventory {
     try {
         $files = [System.Collections.Generic.List[string]]::new()
         $stack = [System.Collections.Generic.Stack[string]]::new()
-        $stack.Push($RootPath)
+        $stack.Push((ConvertTo-ExtendedPath $RootPath))
         while ($stack.Count -gt 0) {
             $dir = $stack.Pop()
             foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
                 $attr = [IO.File]::GetAttributes($child)
                 if ($attr -band [IO.FileAttributes]::ReparsePoint) { continue }
                 if ($attr -band [IO.FileAttributes]::Directory) { $stack.Push($child) }
-                else { $files.Add($child) }
+                else { $files.Add((ConvertFrom-ExtendedPath $child)) }
             }
         }
         return @{ Status = 'ok'; Files = @($files) }

@@ -5,6 +5,8 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'src\store.ps1')
 . (Join-Path $root 'src\baseline.ps1')
 . (Join-Path $root 'src\note.ps1')
+. (Join-Path $root 'src\asar.ps1')
+. (Join-Path $root 'src\classify.ps1')
 . (Join-Path $root 'src\scan.ps1')
 . (Join-Path $PSScriptRoot 'assert.ps1')
 
