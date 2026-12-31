@@ -1,6 +1,6 @@
 # coding-app-watch
 
-fuck claude
+power to the people and fuck claude
 
 Local notes for the pinned coding-app install roots on this PC. A completed scan records a baseline. Later scans can append a hit when a strict root gains a payload-shaped file or a new loader literal.
 
