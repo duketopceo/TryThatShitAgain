@@ -1,0 +1,92 @@
+{
+  "branch": "feat/coding-app-watch",
+  "completed_at": "2026-12-31T00:27:39Z",
+  "cost": {
+    "host": "grok",
+    "scope": {
+      "base": "0a695873e3b2f487d47c09def98b2ce24799043d",
+      "changed_lines": 2171,
+      "deleted_band": "none",
+      "depth": "full",
+      "exec_nontest_lines": 1351,
+      "hard_block_full": true,
+      "size_band": "large",
+      "unclassified_lines": 13
+    },
+    "stages": [
+      {
+        "elapsed_seconds": 32.054,
+        "ended_at": "2026-12-30T23:50:48.979540+00:00",
+        "facts": {
+          "base": "0a695873e3b2f487d47c09def98b2ce24799043d",
+          "changed_lines": 2171,
+          "deleted_band": "none",
+          "depth": "full",
+          "exec_nontest_lines": 1351,
+          "hard_block_full": true,
+          "size_band": "large",
+          "unclassified_lines": 13
+        },
+        "stage": "scope",
+        "started_at": "2026-12-30T23:50:16.925396+00:00"
+      },
+      {
+        "elapsed_seconds": 114.008,
+        "ended_at": "2026-12-30T23:52:42.987535+00:00",
+        "facts": {
+          "peer": "not-started",
+          "peer_reason": "jobs-root-acl"
+        },
+        "reviewers": 7,
+        "stage": "select",
+        "started_at": "2026-12-30T23:50:48.979540+00:00"
+      },
+      {
+        "elapsed_seconds": 921.715,
+        "ended_at": "2026-12-31T00:07:31.322257+00:00",
+        "facts": {
+          "outcome": "in-process-fallback"
+        },
+        "stage": "peer",
+        "started_at": "2026-12-30T23:52:09.607586+00:00"
+      },
+      {
+        "candidates": 28,
+        "elapsed_seconds": 888.515,
+        "ended_at": "2026-12-31T00:07:31.502381+00:00",
+        "stage": "dispatch",
+        "started_at": "2026-12-30T23:52:42.987535+00:00"
+      },
+      {
+        "candidates": 14,
+        "elapsed_seconds": 600.249,
+        "ended_at": "2026-12-31T00:17:57.594575+00:00",
+        "stage": "merge",
+        "started_at": "2026-12-31T00:07:57.345447+00:00"
+      },
+      {
+        "elapsed_seconds": 304.0,
+        "ended_at": "2026-12-31T00:23:39.383314+00:00",
+        "stage": "validate",
+        "started_at": "2026-12-31T00:18:35.383354+00:00"
+      },
+      {
+        "elapsed_seconds": 169.307,
+        "ended_at": "2026-12-31T00:27:40.000149+00:00",
+        "stage": "report",
+        "started_at": "2026-12-31T00:24:50.693294+00:00"
+      }
+    ],
+    "status": "complete",
+    "totals": {
+      "artifact_bytes": 617035,
+      "candidates": 28,
+      "elapsed_seconds": 3029.848,
+      "reviewers": 7
+    },
+    "truncated_events": 0
+  },
+  "head_sha": "093f455313c3074082307561a96fb93f5c27031f",
+  "run_id": "20261230-165016-c2291c17",
+  "verdict": "Not ready"
+}

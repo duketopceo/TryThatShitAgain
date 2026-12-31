@@ -9,6 +9,6 @@ Kept so a later compacted session can resume from disk.
 - Local checkout: `C:\Users\kimba\Documents\GitHub\coding-app-watch`
 - GitHub repo: `duketopceo/TryThatShitAgain`
 
-The review merged 14 primary findings. Validation was interrupted before `validator-verdicts.json` and `review.json` were written. Those files are not in this folder. Do not treat this folder as a completed code-review receipt.
+The review is complete for head `093f455`. Verdict: Not ready. Fourteen findings were confirmed: one P0, ten P1, three P2. Later commits on this repo are the readme and this receipt folder. The code those findings cite is still the reviewed head.
 
-The copy in `20261230-165016-c2291c17` is the run directory from that review: per-reviewer artifacts, `finish-input.json`, `synthesized-findings.json`, and `validator-input.json`.
+The copy in `20261230-165016-c2291c17` includes `review.json`, `metadata.json`, and `validator-verdicts.json`.
