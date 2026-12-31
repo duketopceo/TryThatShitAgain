@@ -1,0 +1,942 @@
+{
+  "fold_in": {
+    "outcome": "in-process-fallback",
+    "artifact": null,
+    "coverage": "adversarial lens: in-process fallback (cross-model peer not run: jobs-root ACL could not be hardened; refusing a root whose privacy is unverified)."
+  },
+  "findings": [
+    {
+      "#": 1,
+      "autofix_class": "gated_auto",
+      "confidence": 100,
+      "evidence": [
+        "src/asar.ps1:26 -- $offset = [int]$value.offset",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes has no try/catch; only a $null return preserves the key (src/scan.ps1:163-165), and the root loop is inside try/finally that only disposes the lock.",
+        "Reproduced: a header {\"native.node\":{\"size\":12,\"unpacked\":true}} makes Read-AsarEntries throw PropertyNotFoundException. Installed app.asar files have offset-less unpacked entries (OpenCode desktop 18, Antigravity 378, Claude Desktop 8, including .node/.exe/.dll)."
+      ],
+      "file": "src/asar.ps1",
+      "first_evidence": "src/asar.ps1:26 -- $offset = [int]$value.offset",
+      "independent_reviewers": [
+        "correctness"
+      ],
+      "line": 26,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "correctness"
+      ],
+      "severity": "P0",
+      "suggested_fix": "In Read-AsarEntries, before casting size/offset, read the property names and continue when 'offset' or 'size' is absent (unpacked and link entries). In Invoke-WatchScan, treat a throw from Read-AsarEntries like a null header: preserve the asar key and continue the root so one bad archive cannot abandon later roots.",
+      "title": "Unpacked asar entries abort the whole scan",
+      "why_it_matters": "A normal scan of OpenCode desktop, Antigravity, or Claude Desktop never finishes. Their app.asar headers list unpacked native files with a size and no offset, and StrictMode throws PropertyNotFoundException on the missing offset before any bytes are copied. Invoke-WatchScan does not catch that throw, so the lock is dropped, that root's baseline is not written, and every later catalog root (including Grok Build) is skipped on every run. Skip entries that have no offset; the real copies already sit on disk under app.asar.unpacked and are classified by the normal file walk."
+    },
+    {
+      "#": 2,
+      "autofix_class": "manual",
+      "confidence": 100,
+      "evidence": [
+        "src/asar.ps1:28 -- [Array]::Copy($Bytes, $dataAt + $offset, $slice, 0, $size)",
+        "src/asar.ps1:14 -- $header = $json | ConvertFrom-Json",
+        "src/asar.ps1:8 -- if ($headerAt + $headerLength -gt $Bytes.Length) { return $null }",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes",
+        "src/scan.ps1:163 -- if ($null -eq $entries) {",
+        "src/asar.ps1:25 -- $size = [int]$value.size and $offset = [int]$value.offset are taken from the header with no bounds check against $Bytes.Length",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes sits in the root loop with no try",
+        "src/scan.ps1:163 -- a null entry list is preserved and the file loop continues; an exception never reaches that branch",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts is after the root loop, so the exception skips it"
+      ],
+      "file": "src/asar.ps1",
+      "first_evidence": "src/asar.ps1:28 -- [Array]::Copy($Bytes, $dataAt + $offset, $slice, 0, $size)",
+      "independent_reviewers": [
+        "reliability",
+        "adversarial"
+      ],
+      "line": 28,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability",
+        "adversarial"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Wrap ConvertFrom-Json and the walk in Read-AsarEntries in try/catch and return $null on failure, including ArgumentException from Array.Copy and a size or offset that does not fit the buffer. Leave the caller's null check at src/scan.ps1:163, which already preserves the previous record. Do not treat a missing offset as this failure: an unpacked entry must be skipped so the rest of the archive is still walked.",
+      "title": "Malformed asar throws and skips later roots",
+      "why_it_matters": "A strict root whose app.asar has bad JSON or an entry size or offset past the buffer throws out of the scan. Archives that are too short already return null and stay unseen, but ConvertFrom-Json and Array.Copy are outside that path, and the scan does not catch the throw. The same file is still there on the next 15-minute run, so later roots are not baselined and no status line is written until the archive is removed. Catch those parse and copy failures and return null, which the scanner already keeps as unseen. Invoke-WatchHitToasts runs after the root loop, so the same throw also skips the toast pass."
+    },
+    {
+      "#": 3,
+      "autofix_class": "manual",
+      "confidence": 100,
+      "evidence": [
+        "src/collector.ps1:94 -- [StructLayout(LayoutKind.Sequential)] public struct WatchTokenPrivileges { public uint Count; public long Luid; public uint Attributes; }",
+        "src/collector.ps1:80 -- AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);",
+        "Marshal.OffsetOf on this 64-bit process: default layout Luid=8 Attributes=16; Pack=4 layout Luid=4 Attributes=12. StructureToPtr of LUID 0x1122334455667788 wrote four zero pad bytes before the LUID.",
+        "src/collector.ps1:314 -- DisableSecurityPrivilege runs immediately before Open-WatchNoteHandle",
+        "src/collector.ps1:97 -- public long Luid;",
+        "src/collector.ps1:94 -- [StructLayout(LayoutKind.Sequential)] public struct WatchTokenPrivileges",
+        "src/collector.ps1:314 -- else branch calls [WatchCollectorNative]::DisableSecurityPrivilege() after the event loop and before Open-WatchNoteHandle",
+        "Probed the same struct with Marshal.OffsetOf: size 24, Luid at 8, Attributes at 16. Native TOKEN_PRIVILEGES is 16 bytes with the LUID at 4 and Attributes at 12.",
+        "tests/collector.tests.ps1:175 -- DropPrivilege script block sets $priv.Enabled = $false and the assertion reads that flag, not the process token"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:94 -- [StructLayout(LayoutKind.Sequential)] public struct WatchTokenPrivileges { public uint Count; public long Luid; public uint Attributes; }",
+      "independent_reviewers": [
+        "security",
+        "adversarial"
+      ],
+      "line": 94,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "security",
+        "adversarial"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Mark WatchTokenPrivileges with [StructLayout(LayoutKind.Sequential, Pack = 4)] so Count, Luid, and Attributes occupy 16 bytes at offsets 0, 4, and 12. After AdjustTokenPrivileges, require a true return and Marshal.GetLastWin32Error() of 0; if the disable fails, close the token and return before Open-WatchNoteHandle.",
+      "title": "Privilege struct leaves SeSecurityPrivilege enabled",
+      "why_it_matters": "An elevated collector that calls DisableSecurityPrivilege still returns with SeSecurityPrivilege enabled, including across the note open that the drop is supposed to precede. WatchTokenPrivileges uses a sequential long Luid, and on this 64-bit runtime that field is marshalled at offset 8 with Attributes at offset 16, while TOKEN_PRIVILEGES places the LUID at offset 4 and Attributes at offset 12. AdjustTokenPrivileges therefore updates a shifted LUID, the false return and ERROR_NOT_ALL_ASSIGNED are ignored, and audit-policy rights stay on for the rest of the elevated process. Pack the struct to 4 and do not open the note unless the disable reports success."
+    },
+    {
+      "#": 4,
+      "autofix_class": "gated_auto",
+      "confidence": 100,
+      "evidence": [
+        "src/scan.ps1:236 -- if (-not (Write-BaselineFile -Path $baselinePath -Document $doc -ExpectedIdentity $identity)) {",
+        "src/scan.ps1:240 -- foreach ($note in $pending) { Add-WatchNote -StoreRoot $store -Record $note }",
+        "src/baseline.ps1:154 -- Move-Item -LiteralPath $tmp -Destination $Path -Force",
+        "src/note.ps1:17 -- $stream = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)",
+        "src/collector.ps1:49 -- const uint FileShareRead = 1;",
+        "src/classify.ps1:71 -- $absent = $null -eq $Prior",
+        "src/classify.ps1:75 -- if ($absent -and ($extensionHit -or $entropyHit)) { $hit = $true }",
+        "src/classify.ps1:77 -- elseif ($known -and $null -ne $priorHash -and $priorHash -ne (Get-ContentHash $Bytes) -and $newLiterals.Count -eq 0) { $log = $true }"
+      ],
+      "file": "src/scan.ps1",
+      "first_evidence": "src/scan.ps1:236 -- if (-not (Write-BaselineFile -Path $baselinePath -Document $doc -ExpectedIdentity $identity)) {",
+      "independent_reviewers": [
+        "reliability"
+      ],
+      "line": 240,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability"
+      ],
+      "severity": "P1",
+      "suggested_fix": "In Write-BaselineFile, stop before Move-Item and let Invoke-WatchScan append $pending first; call Move-Item only after every Add-WatchNote flush returns. On a note failure, Remove-Item the temp baseline and continue to the next root with the previous baseline untouched. Wrap each root's body so one failure cannot skip later roots or the status line. Assumption: a duplicate note if the process dies after the append and before the move is preferable to a silent miss.",
+      "title": "Baseline commit drops the hit if note write fails",
+      "why_it_matters": "If the hit note cannot be appended after the baseline is replaced, that payload is never noted. The next scan sees a baselined path with the same hash, and classification emits a hit only for an absent path or a new loader literal, so running the scan again does not repair the miss. The same uncaught exception also skips every later root, the toast pass, and the completion status line. Flush the pending notes before Move-Item publishes the new baseline, and if a note write throws, delete the temp baseline and leave the previous file in place so the next scan retries."
+    },
+    {
+      "#": 5,
+      "autofix_class": "gated_auto",
+      "confidence": 100,
+      "evidence": [
+        "src/toast.ps1:114 -- $key = [string]$note.time + '|' + [string]$note.path",
+        "src/collector.ps1:334 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $candidate.product; path = $candidate.path; text = $candidate.text } | Out-Null",
+        "src/collector.ps1:329 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $first.product; path = $first.path; text = $first.text } | Out-Null",
+        "src/scan.ps1:2 -- Set-StrictMode -Version Latest",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts runs after baselines are written and before the status note, with no catch",
+        "Verified on pwsh 7.7: ConvertFrom-Json of a collector hit has properties type, product, path, text only, and [string]$note.time under StrictMode throws PropertyNotFoundException.",
+        "tests/toast.tests.ps1:81 -- the stand-in collector note sets time = '2026-12-30T00:00:00.0000000Z', so the suite never loads a real collector hit"
+      ],
+      "file": "src/toast.ps1",
+      "first_evidence": "src/toast.ps1:114 -- $key = [string]$note.time + '|' + [string]$note.path",
+      "independent_reviewers": [
+        "adversarial"
+      ],
+      "line": 114,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "adversarial"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Write a UTC time on every collector hit, matching scanner hits, and in Invoke-WatchHitToasts read time only when PSObject.Properties contains it (the check Start-DefaultWatchToast already uses). Treat a missing time as an empty dedupe key so an already-written collector line cannot throw.",
+      "title": "Collector hit without time wedges later scans",
+      "why_it_matters": "A collector hit is the event the next scan is supposed to toast. That line has no time field, and the scan runs under StrictMode, so the first collector hit throws PropertyNotFoundException inside the toast pass. Baselines for that run are already written, the status line is not, and every later scheduled scan dies on the same line, so collector hits never toast and later hits in the file are skipped. The toast test plants a collector-shaped note that already has time, so the suite stays green."
+    },
+    {
+      "#": 6,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/baseline.ps1:101 -- return [string]$json.version",
+        "src/baseline.ps1:90 -- if (-not [string]::IsNullOrWhiteSpace($VersionHint)) { return $VersionHint }",
+        "src/baseline.ps1:94 -- if ($leaf -like 'app-*') { return $leaf }",
+        "src/baseline.ps1:104 -- catch {",
+        "src/roots.ps1:119 -- $item.VersionHint = [string]$pkg.Version",
+        "src/scan.ps1:218 -- $token = Get-VersionToken -RootPath $root.Path -IsFile $root.IsFile -VersionHint $root.VersionHint -ReadFailed ([ref]$readFailed)",
+        "tests/collector.tests.ps1:192 -- $versionCatalog = @([pscustomobject]@{ Id = 'tool'; Product = 'Fixture'; Class = 'strict'; Kind = 'file'; Path = $tool })"
+      ],
+      "file": "src/baseline.ps1",
+      "first_evidence": "src/baseline.ps1:101 -- return [string]$json.version",
+      "independent_reviewers": [
+        "testing"
+      ],
+      "line": 101,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "testing"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Add scan-level cases that keep the existing exe FileVersion test. One directory root whose resources\\app\\package.json version changes across two scans must set versionChangedAt and versionWindowStart to the previous scannedAt. One app-* leaf root must use that leaf as the token. One Appx hashtable whose Version changes across two scans must do the same via VersionHint. After a good package.json baseline, replace it with invalid JSON and assert versionToken stays put and versionChangedAt stays empty.",
+      "title": "Directory and Appx version sources are untested",
+      "why_it_matters": "Most watched roots are directories or Appx packages, and the one-hour collector window opens only after Get-VersionToken changes. The only window test copies cmd.exe over itself and reads FileVersion on a Kind=file root, so a broken package.json read, an ignored app-* folder name, a corrupt package.json that should keep the old token, or a dropped Appx VersionHint still passes. Those installs would keep versionChangedAt empty and the collector would ignore a real query after an update."
+    },
+    {
+      "#": 7,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:277 -- $baselines = @(Read-WatchBaselines $StoreRoot)",
+        "src/collector.ps1:172 -- $rows += (Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json)",
+        "src/collector.ps1:294 -- $start = ConvertTo-UtcTime $baseline.versionWindowStart",
+        "src/collector.ps1:314 -- if ($null -ne $DropPrivilege) { & $DropPrivilege } else { Initialize-WatchCollectorNative; [WatchCollectorNative]::DisableSecurityPrivilege() }",
+        "src/collector.ps1:318 -- try { only wraps the note append, after the drop call"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:277 -- $baselines = @(Read-WatchBaselines $StoreRoot)",
+      "independent_reviewers": [
+        "security"
+      ],
+      "line": 277,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "security"
+      ],
+      "severity": "P1",
+      "suggested_fix": "After the audit-policy and SACL queries, enter a try/finally whose finally always calls DisableSecurityPrivilege (or the DropPrivilege hook) before any baseline read. Catch ConvertFrom-Json and ConvertTo-UtcTime failures per file, skip that baseline, and still perform the drop. The tests currently stub the drop with a scriptblock, so also assert the native disable still runs when a baseline file is not JSON.",
+      "title": "CWE-271 baseline parse skips privilege drop",
+      "why_it_matters": "A user who can write the baseline directory can make the elevated collector leave SeSecurityPrivilege enabled for its caller. Read-WatchBaselines runs ConvertFrom-Json on every baselines\\*.json before DisableSecurityPrivilege, and that work is not inside a finally, so invalid JSON throws straight out of Invoke-WatchCollector. A well-formed file with a bad versionWindowStart throws later at ConvertTo-UtcTime, still before the drop. The script entry point only sheds the privilege by exiting; an in-process host that catches the error, which is how the DropPrivilege hook is shaped, keeps audit-policy rights."
+    },
+    {
+      "#": 8,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:300 -- if ($null -eq $cover -or [int]$cover.Days -lt 7 -or [bool]$cover.PriorQuery) { continue }",
+        "tests/collector.tests.ps1:36 -- 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $false; Gap = $false }",
+        "tests/collector.tests.ps1:67 -- $seenCover = @{ 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $true; Gap = $false } }",
+        "tests/collector.tests.ps1:98 -- $downCover = @{ 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $false; Gap = $false; DownFrom = '2026-12-30T12:20:00.0000000Z'; DownTo = '2026-12-30T12:40:00.0000000Z' } }"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:300 -- if ($null -eq $cover -or [int]$cover.Days -lt 7 -or [bool]$cover.PriorQuery) { continue }",
+      "independent_reviewers": [
+        "testing"
+      ],
+      "line": 300,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "testing"
+      ],
+      "severity": "P1",
+      "suggested_fix": "In tests/collector.tests.ps1, clone the quiet-week hit but set Days = 6 for C:\\apps\\claude.exe and assert the alerts file has no type hit. Keep the existing Days = 7 hit so the boundary stays exact.",
+      "title": "Quiet-week coverage below seven days is untested",
+      "why_it_matters": "A watched image can query Cryptography before a quiet week of collector coverage and the suite still passes. Every hit fixture sets Days to 7, and the prior-query and downtime cases also use 7, so deleting the `-lt 7` check still leaves those assertions green. The collector is supposed to skip that hit until coverage is at least seven days with no prior query. Add a Days 6 case on the same quiet identity and expect no hit."
+    },
+    {
+      "#": 9,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/roots.ps1:32 -- $match = [regex]::Match($text, '\"([^\"]+)\"')",
+        "src/roots.ps1:144-148 -- ConvertTo-ProductRoot $unique[0] then Status = 'resolved' with no Test-Path on the target. src/scan.ps1:132-135 then maps a missing inventory to status unseen.",
+        "Installed shims: opencode.cmd's only quote is %dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe (Test-Path false; the same path under the npm directory exists). droid.cmd's first quote is %dp0%\\node.exe (Test-Path false) and the launcher script bin\\droid contains zero quoted .exe paths, while @factory\\cli\\node_modules\\@factory\\cli-win32-x64\\bin\\droid.exe exists."
+      ],
+      "file": "src/roots.ps1",
+      "first_evidence": "src/roots.ps1:32 -- $match = [regex]::Match($text, '\"([^\"]+)\"')",
+      "independent_reviewers": [
+        "correctness"
+      ],
+      "line": 32,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "correctness"
+      ],
+      "severity": "P1",
+      "suggested_fix": "In Resolve-NpmCmdTarget, replace %dp0% and %~dp0 with the .cmd directory and return the first quoted path that passes Test-Path, else $null. Do not mark Kind npm resolved unless that path exists. For npm-launcher, if the resolved script has no quoted exe, use a droid.exe (or <shim>.exe) found under that package's node_modules, which is where @factory/cli-win32-x64\\bin\\droid.exe lives; assumption: the platform binary basename matches the shim.",
+      "title": "Global npm shims never resolve install roots",
+      "why_it_matters": "OpenCode CLI and Factory Droid never get a baseline on a normal npm global install. Resolve-NpmCmdTarget returns the first quoted string with %dp0% unexpanded, so opencode.cmd is marked resolved at the literal path %dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe, which does not exist, and every scan records that strict root as unseen. droid.cmd's first quote is %dp0%\\node.exe, so Resolve-LauncherExecutable fails Test-Path and Factory Droid stays unresolved even though droid.exe is installed; the JS launcher also contains no quoted .exe for that regex. Expand %dp0% to the .cmd directory and accept only a path that exists."
+    },
+    {
+      "#": 10,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/scan.ps1:196 -- foreach ($existingKey in $stale) { [void]$paths.Remove($existingKey) }",
+        "src/classify.ps1:71 -- $absent = $null -eq $Prior",
+        "src/classify.ps1:75 -- if ($absent -and ($extensionHit -or $entropyHit)) { $hit = $true }",
+        "tests/baseline.tests.ps1:42 -- Remove-Item -LiteralPath $app -Recurse -Force",
+        "tests/baseline.tests.ps1:47 -- Assert-True ($null -ne $doc.paths.'snapshot_blob.bin') 'version-stripped key remains'"
+      ],
+      "file": "src/scan.ps1",
+      "first_evidence": "src/scan.ps1:196 -- foreach ($existingKey in $stale) { [void]$paths.Remove($existingKey) }",
+      "independent_reviewers": [
+        "testing"
+      ],
+      "line": 196,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "testing"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Baseline a strict root that contains payload.dll, delete only that file, scan again, and assert the baseline no longer has payload.dll. Recreate payload.dll and assert exactly one new hit for that path. Keep the app-* rename test as the version-stripped identity case.",
+      "title": "Removed payload keys are never proven stale",
+      "why_it_matters": "If a baselined payload path is deleted and later reappears, it should be absent and hit again. Stale keys are removed only by the unseen-key sweep. Tests that delete app-1.0.0 recreate the same version-stripped names, so the key never goes stale. A sweep that stops removing keys leaves the old baselined record in place, the extension rule does not fire, and the re-added file produces no hit."
+    },
+    {
+      "#": 11,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/scan.ps1:75 -- $proc = Start-Process -FilePath $start.FileName -ArgumentList $start.Arguments -Wait -PassThru -WindowStyle Hidden",
+        "src/toast.ps1:122 -- $code = & $Launcher $note",
+        "src/toast.ps1:126 -- Add-WatchNote -StoreRoot $StoreRoot -Record @{",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts -StoreRoot $store -WatchRoots $watchPaths -ProgramsDirectory $programs -Launcher $launcher -Elevated:$elevated",
+        "src/scan.ps1:109 -- $lock = Open-ScanLock $store",
+        "src/scan.ps1:110 -- if ($null -eq $lock) { return @{ Locked = $true; Store = $store } }",
+        "src/store.ps1:28 -- return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)",
+        "src/schedule.ps1:11 -- $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"
+      ],
+      "file": "src/scan.ps1",
+      "first_evidence": "src/scan.ps1:75 -- $proc = Start-Process -FilePath $start.FileName -ArgumentList $start.Arguments -Wait -PassThru -WindowStyle Hidden",
+      "independent_reviewers": [
+        "reliability"
+      ],
+      "line": 75,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability"
+      ],
+      "severity": "P1",
+      "suggested_fix": "In Start-DefaultWatchToast, start the helper without -Wait and call WaitForExit(10000); on timeout, kill the process and return a non-zero code. In Invoke-WatchHitToasts, catch a throwing launcher or shortcut setup, set the result to 'toast not shown', and still append that toast note. Move Invoke-WatchHitToasts to after the scan lock is disposed so a stuck helper cannot block the next baseline.",
+      "title": "Toast errors retry forever and hold the scan lock",
+      "why_it_matters": "A toast helper that throws never appends 'toast not shown', so every later scan starts it again instead of recording the failure once. A helper that does not exit is a detection outage: Start-Process -Wait runs while the scan still holds scan.lock with FileShare.None, and the next run either is ignored by the task setting or returns Locked and writes nothing. Bound the wait, kill the helper on timeout, and on any failure append 'toast not shown' once before releasing the lock."
+    },
+    {
+      "#": 14,
+      "autofix_class": "manual",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:241 -- [WatchCollectorNative]::Close($dir)",
+        "src/collector.ps1:244 -- $handle = [WatchCollectorNative]::OpenForAppend($full)",
+        "src/collector.ps1:52 -- const uint ReparseAndBackup = 0x02200000;",
+        "src/collector.ps1:56 -- return CreateFileW(path, FileAppendData, FileShareRead, IntPtr.Zero, OpenAlways, ReparseAndBackup, IntPtr.Zero);",
+        "src/collector.ps1:52 -- const uint ReparseAndBackup = 0x02200000; which is FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT",
+        "src/collector.ps1:56 -- CreateFileW on the full note path uses those flags, so only the final component is opened without following a reparse point",
+        "tests/collector.tests.ps1:156 -- the junction is created before Invoke-CollectorCase, which does not cover a replacement after Close and before OpenForAppend"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:241 -- [WatchCollectorNative]::Close($dir)",
+      "independent_reviewers": [
+        "security",
+        "adversarial"
+      ],
+      "line": 241,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "security",
+        "adversarial"
+      ],
+      "severity": "P2",
+      "suggested_fix": "Keep each accepted parent handle open and open the next component relative to that handle (NtCreateFile with the parent as RootDirectory, FILE_FLAG_OPEN_REPARSE_POINT, and FILE_FLAG_BACKUP_SEMANTICS), closing the parent only after the child handle is held. Do not call CreateFileW on the full note path after those handles are closed. Keep failing closed when any component is a reparse point.",
+      "title": "Note reparse check closes the directory before append",
+      "why_it_matters": "A user who can rename a parent of the note file can redirect the elevated append into a directory the user could not create. Open-WatchNoteHandle opens each parent with FILE_FLAG_OPEN_REPARSE_POINT, records that it is not a reparse point, then closes the handle; the later CreateFileW walks the full path again. That flag does not pin intermediate junctions, and OPEN_ALWAYS can create alerts.jsonl in the junction target. A junction that stays in place for the whole call is still refused, which is the case the collector test covers. The collector test plants the junction before the call, so it does not cover a replacement after Close. Security ranked the race P2 and adversarial ranked it P1; the swap is not normal usage, so this stays P2."
+    },
+    {
+      "#": 16,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:317 -- if ($handle -eq [IntPtr]::Zero) { return }",
+        "src/collector.ps1:245 -- if ($handle -eq [IntPtr]::new(-1) -or $handle -eq [IntPtr]::Zero) { return [IntPtr]::Zero }",
+        "src/collector.ps1:334 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $candidate.product; path = $candidate.path; text = $candidate.text } | Out-Null",
+        "src/collector.ps1:67 -- public static bool Append(IntPtr handle, byte[] bytes) {",
+        "src/note.ps1:17 -- $stream = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:317 -- if ($handle -eq [IntPtr]::Zero) { return }",
+      "independent_reviewers": [
+        "reliability"
+      ],
+      "line": 317,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability"
+      ],
+      "severity": "P2",
+      "suggested_fix": "Split Open-WatchNoteHandle's result so a reparse still returns without writing, and a CreateFileW failure other than a reparse throws. Check every Add-WatchCollectorLine result and throw if it returns false instead of piping it to Out-Null. Assumption: the external elevated host retries when this function throws, which a silent return cannot trigger.",
+      "title": "Failed collector append is ignored",
+      "why_it_matters": "A qualifying Cryptography query produces no note when the alert file is busy or the write does not finish, and the run still returns as if it finished. A sharing violation comes back as the same IntPtr.Zero as a refused reparse, and a short WriteFile is discarded with Out-Null, so the caller cannot tell a dropped hit from a deliberate no-write and has no signal to submit those events again. Keep the reparse refusal silent, and fail the run when the open is a lock or the append does not write the whole line."
+    },
+    {
+      "#": 17,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/note.ps1:34 -- $notes += ($line | ConvertFrom-Json)",
+        "src/toast.ps1:105 -- $notes = @(Get-WatchNotes $StoreRoot)",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts -StoreRoot $store -WatchRoots $watchPaths -ProgramsDirectory $programs -Launcher $launcher -Elevated:$elevated",
+        "src/scan.ps1:255 -- Add-WatchNote -StoreRoot $store -Record @{"
+      ],
+      "file": "src/note.ps1",
+      "first_evidence": "src/note.ps1:34 -- $notes += ($line | ConvertFrom-Json)",
+      "independent_reviewers": [
+        "reliability"
+      ],
+      "line": 34,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability"
+      ],
+      "severity": "P2",
+      "suggested_fix": "In Get-WatchNotes, wrap each ConvertFrom-Json in try/catch and continue past a line that does not parse. Leave readable hit and toast lines in the returned list so Invoke-WatchHitToasts can still record 'toast not shown' or 'shown' and the scan can append its status line.",
+      "title": "One bad note line fails every later scan",
+      "why_it_matters": "One torn or non-JSON line in alerts.jsonl makes the toast pass throw before it records anything. The scan then never writes the toast result or the completion status line, and the bad line is still there on the next run, so toast and status stay wedged while baselines keep moving. Skip unreadable lines and continue so one torn append cannot fail every later scan."
+    }
+  ],
+  "pre_existing_findings": [],
+  "residual_risks": [
+    "#12 Duplicated SHA256 digest formatting (src/classify.ps1:93): A later scan appends a content-change log only when the digest stored last time differs from a new digest of the same bytes. Loose files store the digest from Read-SharedBytes and compare it with Get-ContentHash, two copies of the same SHA256-to-hex formatting. Changing dashes, casing, or the hashed buffer in only one copy makes every later edit of a baselined file either always log or never log. Move Get-ContentHash into baseline.ps1 and call it from Read-SharedBytes so one formatter owns the string the log branch compares.",
+    "#13 First enumerated exe opens the wrong version hour (src/baseline.ps1:113): Directory roots that have no package.json version bind the cryptography window to whichever exe Get-ChildItem returns first. A helper bump then opens the hour, and a real product update that does not change that first file never opens it, so the collector alerts the wrong interval or stays silent. Enumeration order is not the product identity, and several strict path roots are directories of binaries rather than a single file.",
+    "#19 Path override channel has no caller (src/roots.ps1:81): Every scan already resolves roots from a catalog whose entries carry the install path. PathOverrides is a second channel that can replace path, file-ness, and version hint, and no caller passes it, so the branch never runs. Readers still have to preserve that shape. Remove the parameter and the branch; catalog resolution is unchanged.",
+    "#21 Fowler: Data Clumps in path records (src/scan.ps1:21): The next scan classifies a path from the record Copy-BaselineRecord kept, not from the object written on the previous pass. That copier, New-ClassifiedRecord, and the unseen-file literal each spell the same seven keys. They match today, but the copier is an allowlist, so a field added or renamed in only one writer is dropped before the next classification and hit or log decisions run on a partial record. One New-WatchPathRecord should be the only place those keys are written.",
+    "#22 Unused task registrar beside in-memory schedule (src/schedule.ps1:18): Nothing in this repo registers the watch. The schedule the plan asks for is the in-memory task tests already build: interactive logon, 15 minutes, limited integrity. Register-WatchScheduledTask calls Register-ScheduledTask -Force and has no caller, so it is an install side effect scans, notes, and tests never reach. Delete that function and keep New-WatchScheduledTask.",
+    "#24 Shared test helpers tied to file order (tests/run.ps1:17): The suite loader dot-sources every tests/*.tests.ps1 file in directory order and does not define shared fixtures first. New-TestStore, New-Bytes, and the TestCount reset live in baseline.tests.ps1, while the classify, collector, and toast files call them at dot-source time. A listing that returns another test file first, or a new file that sorts ahead of baseline.tests.ps1, throws at the first New-TestStore call and the run never reaches an assertion. Move those definitions into tests/assert.ps1, which run.ps1 already loads before the test files.",
+    "#25 Unresolved shim list is never read (src/roots.ps1:79): A missing npm shim is already skipped, and the root stays unresolved only when no target remains. UnresolvedShims records those skips and nothing in the scan, the note writer, or the tests reads the list, so it cannot change a hit, a baseline, or a status line. It looks like partial shim failure is reported when it is not. Drop the field and the appends.",
+    "src/collector.ps1:342 passes only -StoreRoot. The script entry does not read the Security log or build coverage, so running collector.ps1 directly cannot append a Cryptography note.",
+    "ConvertTo-BaselineKey (src/baseline.ps1:10) drops the first app-* path segment even when that segment is a file name, so two root-level app-* files can share one baseline key.",
+    "ConvertTo-BaselineKey (src/baseline.ps1:10) and ConvertTo-ImageIdentity (src/collector.ps1:118) both strip the first app-* segment and cannot share a helper, because collector tests forbid dot-sourcing another repo script. Editing only one copy makes a versioned image miss its baseline.",
+    "Read-BaselineFile (src/baseline.ps1:130) does not catch ConvertFrom-Json. A baseline that cannot parse aborts that scan and the next one at the same file. The normal writer uses a temp file and Move-Item, so this is an edited or torn file.",
+    "AuditQuerySystemPolicy is imported as a 4-byte bool at src/collector.ps1:43 while advapi32 returns a 1-byte BOOLEAN. No test calls the live query.",
+    "callsite completeness: grep-only. No in-repo caller of Register-WatchScheduledTask, PathOverrides, or UnresolvedShims was found; an out-of-repo caller would not show up in the tree."
+  ],
+  "testing_gaps": [
+    "#15 Privilege test bypasses DisableSecurityPrivilege (src/collector.ps1:314): The suite reports that SeSecurityPrivilege is disabled before the note opens, but the test passes DropPrivilege and BeforeNoteOpen, so the production else branch never runs. Moving DisableSecurityPrivilege below Open-WatchNoteHandle still passes. The script entry point only passes StoreRoot, which is the branch the test does not execute. The note file can be opened while the privilege is still enabled and no check fails.",
+    "#18 Live watch catalog is never asserted (src/roots.ps1:14): The paths this watcher actually scans are Get-WatchCatalog, including Grok Build at C:\\Program Files\\cursor and the quiet .grok tree. Every test passes its own catalog object, and the quiet-tree test rebuilds a lookalike by hand. Removing the cursor root or adding a Grok Bot root does not fail the suite. A collector fixture mentions GrokBot.exe only as an image outside an empty coverage map, which does not read the catalog.",
+    "#20 Later binary asar entries never produce a hit (src/scan.ps1:172): A new .dll or high-entropy file packed into app.asar after the first completed scan should append a hit. The suite does hit a changed loader.js inside an asar, and it does hit umber-finch.bin written beside the archive, but it never adds a payload-shaped asar entry on a later scan. packed.dat is scanned once, while the first scan forces Hit false for every file. Stopping classification of non-text asar entries, or passing a zero length into the entropy check, would leave the current assertions green.",
+    "#23 Collector ready negatives share one failing fixture (tests/collector.tests.ps1:43): A ready policy with the audit ACE missing, or success auditing plus failure auditing, should write one \"signal is off\" line and no hit. The only negative fixture sets Success to false and AcePresent to false together. Deleting either conjunct of the ready check leaves that test green, and the hit fixtures pass both checks as true, so they do not notice the deletion either. Failure auditing alone is never set.",
+    "npm-launcher success is untested. tests/baseline.tests.ps1 only feeds a droid.cmd whose script contains no exe path, so Resolve-LauncherExecutable never returns a path.",
+    "No scan fixture uses a junction. Get-Inventory skips reparse children and Test-ReparsePath marks a reparse root unseen (src/baseline.ps1).",
+    "An event earlier than versionWindowStart is not a hit (src/collector.ps1:297). The between-window fixture is inside the window, so removing the lower bound still passes.",
+    "Write-BaselineFile returns false when the baseline identity changes, and the scan then records status dropped and skips notes (src/scan.ps1:236). No test races the baseline file.",
+    "Image and font suffixes are excluded before entropy (src/classify.ps1:10), but the only exclusion fixture is WOFF magic on font.bin. noise.txt is 200 bytes, so it pins the length floor, not the 7.2 floor.",
+    "Get-Inventory has no test where EnumerateFileSystemEntries throws on a child directory; that path marks the whole strict root unseen and does not refresh its baseline.",
+    "Every Invoke-CollectorCase call passes Policy and AcePresent, so Test-WatchPolicyReady and Test-WatchAceReady never call AuditQuerySystemPolicy or the live SACL read."
+  ],
+  "triage_groups": [
+    {
+      "title": "Asar exceptions abort the rest of the scan",
+      "findings": [
+        1,
+        2
+      ],
+      "context": "Read-AsarEntries throws out of the root loop, so later roots, the toast pass, and the status line never run.",
+      "preferred_resolution": "Handle #1 first by skipping unpacked entries that have no offset, then #2 by returning null only when the header or the byte copy actually fails.",
+      "why": "One throw abandons every catalog root after the archive. Returning null for a missing offset would hide #1 instead of scanning the rest of the archive."
+    },
+    {
+      "title": "SeSecurityPrivilege stays enabled",
+      "findings": [
+        3,
+        7
+      ],
+      "context": "The drop runs only after baseline parsing, and WatchTokenPrivileges does not match TOKEN_PRIVILEGES.",
+      "preferred_resolution": "Fix #3 first so the disable targets the real LUID and requires a zero Win32 error, then #7 so a baseline parse error still drops the privilege.",
+      "why": "Either defect leaves audit-policy rights on the elevated host that called the collector."
+    },
+    {
+      "title": "The toast pass stops later scans",
+      "findings": [
+        5,
+        11
+      ],
+      "context": "A collector hit has no time field, and the toast helper is waited on while scan.lock is held.",
+      "preferred_resolution": "Fix #5 so a collector hit cannot throw on a missing time, then #11 so a hung or throwing helper records toast not shown and cannot hold the scan lock.",
+      "why": "Either one wedges later scheduled scans after a hit is already in the note file."
+    },
+    {
+      "title": "The suite does not prove three watcher contracts",
+      "findings": [
+        6,
+        8,
+        10
+      ],
+      "context": "Version tokens, the quiet-week gate, and stale payload keys are implemented, and the current fixtures stay green if those checks are removed.",
+      "preferred_resolution": "Add the three fixtures. None replaces the others. Start with #6, because a wrong version token keeps the collector window closed.",
+      "why": "The fixture suite is the proof of the file and identity rules, and these three boundaries are the ones the suite does not pin."
+    }
+  ],
+  "actionable_findings": [
+    {
+      "#": 1,
+      "autofix_class": "gated_auto",
+      "confidence": 100,
+      "evidence": [
+        "src/asar.ps1:26 -- $offset = [int]$value.offset",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes has no try/catch; only a $null return preserves the key (src/scan.ps1:163-165), and the root loop is inside try/finally that only disposes the lock.",
+        "Reproduced: a header {\"native.node\":{\"size\":12,\"unpacked\":true}} makes Read-AsarEntries throw PropertyNotFoundException. Installed app.asar files have offset-less unpacked entries (OpenCode desktop 18, Antigravity 378, Claude Desktop 8, including .node/.exe/.dll)."
+      ],
+      "file": "src/asar.ps1",
+      "first_evidence": "src/asar.ps1:26 -- $offset = [int]$value.offset",
+      "independent_reviewers": [
+        "correctness"
+      ],
+      "line": 26,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "correctness"
+      ],
+      "severity": "P0",
+      "suggested_fix": "In Read-AsarEntries, before casting size/offset, read the property names and continue when 'offset' or 'size' is absent (unpacked and link entries). In Invoke-WatchScan, treat a throw from Read-AsarEntries like a null header: preserve the asar key and continue the root so one bad archive cannot abandon later roots.",
+      "title": "Unpacked asar entries abort the whole scan",
+      "why_it_matters": "A normal scan of OpenCode desktop, Antigravity, or Claude Desktop never finishes. Their app.asar headers list unpacked native files with a size and no offset, and StrictMode throws PropertyNotFoundException on the missing offset before any bytes are copied. Invoke-WatchScan does not catch that throw, so the lock is dropped, that root's baseline is not written, and every later catalog root (including Grok Build) is skipped on every run. Skip entries that have no offset; the real copies already sit on disk under app.asar.unpacked and are classified by the normal file walk."
+    },
+    {
+      "#": 2,
+      "autofix_class": "manual",
+      "confidence": 100,
+      "evidence": [
+        "src/asar.ps1:28 -- [Array]::Copy($Bytes, $dataAt + $offset, $slice, 0, $size)",
+        "src/asar.ps1:14 -- $header = $json | ConvertFrom-Json",
+        "src/asar.ps1:8 -- if ($headerAt + $headerLength -gt $Bytes.Length) { return $null }",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes",
+        "src/scan.ps1:163 -- if ($null -eq $entries) {",
+        "src/asar.ps1:25 -- $size = [int]$value.size and $offset = [int]$value.offset are taken from the header with no bounds check against $Bytes.Length",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes sits in the root loop with no try",
+        "src/scan.ps1:163 -- a null entry list is preserved and the file loop continues; an exception never reaches that branch",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts is after the root loop, so the exception skips it"
+      ],
+      "file": "src/asar.ps1",
+      "first_evidence": "src/asar.ps1:28 -- [Array]::Copy($Bytes, $dataAt + $offset, $slice, 0, $size)",
+      "independent_reviewers": [
+        "reliability",
+        "adversarial"
+      ],
+      "line": 28,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability",
+        "adversarial"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Wrap ConvertFrom-Json and the walk in Read-AsarEntries in try/catch and return $null on failure, including ArgumentException from Array.Copy and a size or offset that does not fit the buffer. Leave the caller's null check at src/scan.ps1:163, which already preserves the previous record. Do not treat a missing offset as this failure: an unpacked entry must be skipped so the rest of the archive is still walked.",
+      "title": "Malformed asar throws and skips later roots",
+      "why_it_matters": "A strict root whose app.asar has bad JSON or an entry size or offset past the buffer throws out of the scan. Archives that are too short already return null and stay unseen, but ConvertFrom-Json and Array.Copy are outside that path, and the scan does not catch the throw. The same file is still there on the next 15-minute run, so later roots are not baselined and no status line is written until the archive is removed. Catch those parse and copy failures and return null, which the scanner already keeps as unseen. Invoke-WatchHitToasts runs after the root loop, so the same throw also skips the toast pass."
+    },
+    {
+      "#": 3,
+      "autofix_class": "manual",
+      "confidence": 100,
+      "evidence": [
+        "src/collector.ps1:94 -- [StructLayout(LayoutKind.Sequential)] public struct WatchTokenPrivileges { public uint Count; public long Luid; public uint Attributes; }",
+        "src/collector.ps1:80 -- AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);",
+        "Marshal.OffsetOf on this 64-bit process: default layout Luid=8 Attributes=16; Pack=4 layout Luid=4 Attributes=12. StructureToPtr of LUID 0x1122334455667788 wrote four zero pad bytes before the LUID.",
+        "src/collector.ps1:314 -- DisableSecurityPrivilege runs immediately before Open-WatchNoteHandle",
+        "src/collector.ps1:97 -- public long Luid;",
+        "src/collector.ps1:94 -- [StructLayout(LayoutKind.Sequential)] public struct WatchTokenPrivileges",
+        "src/collector.ps1:314 -- else branch calls [WatchCollectorNative]::DisableSecurityPrivilege() after the event loop and before Open-WatchNoteHandle",
+        "Probed the same struct with Marshal.OffsetOf: size 24, Luid at 8, Attributes at 16. Native TOKEN_PRIVILEGES is 16 bytes with the LUID at 4 and Attributes at 12.",
+        "tests/collector.tests.ps1:175 -- DropPrivilege script block sets $priv.Enabled = $false and the assertion reads that flag, not the process token"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:94 -- [StructLayout(LayoutKind.Sequential)] public struct WatchTokenPrivileges { public uint Count; public long Luid; public uint Attributes; }",
+      "independent_reviewers": [
+        "security",
+        "adversarial"
+      ],
+      "line": 94,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "security",
+        "adversarial"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Mark WatchTokenPrivileges with [StructLayout(LayoutKind.Sequential, Pack = 4)] so Count, Luid, and Attributes occupy 16 bytes at offsets 0, 4, and 12. After AdjustTokenPrivileges, require a true return and Marshal.GetLastWin32Error() of 0; if the disable fails, close the token and return before Open-WatchNoteHandle.",
+      "title": "Privilege struct leaves SeSecurityPrivilege enabled",
+      "why_it_matters": "An elevated collector that calls DisableSecurityPrivilege still returns with SeSecurityPrivilege enabled, including across the note open that the drop is supposed to precede. WatchTokenPrivileges uses a sequential long Luid, and on this 64-bit runtime that field is marshalled at offset 8 with Attributes at offset 16, while TOKEN_PRIVILEGES places the LUID at offset 4 and Attributes at offset 12. AdjustTokenPrivileges therefore updates a shifted LUID, the false return and ERROR_NOT_ALL_ASSIGNED are ignored, and audit-policy rights stay on for the rest of the elevated process. Pack the struct to 4 and do not open the note unless the disable reports success."
+    },
+    {
+      "#": 4,
+      "autofix_class": "gated_auto",
+      "confidence": 100,
+      "evidence": [
+        "src/scan.ps1:236 -- if (-not (Write-BaselineFile -Path $baselinePath -Document $doc -ExpectedIdentity $identity)) {",
+        "src/scan.ps1:240 -- foreach ($note in $pending) { Add-WatchNote -StoreRoot $store -Record $note }",
+        "src/baseline.ps1:154 -- Move-Item -LiteralPath $tmp -Destination $Path -Force",
+        "src/note.ps1:17 -- $stream = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)",
+        "src/collector.ps1:49 -- const uint FileShareRead = 1;",
+        "src/classify.ps1:71 -- $absent = $null -eq $Prior",
+        "src/classify.ps1:75 -- if ($absent -and ($extensionHit -or $entropyHit)) { $hit = $true }",
+        "src/classify.ps1:77 -- elseif ($known -and $null -ne $priorHash -and $priorHash -ne (Get-ContentHash $Bytes) -and $newLiterals.Count -eq 0) { $log = $true }"
+      ],
+      "file": "src/scan.ps1",
+      "first_evidence": "src/scan.ps1:236 -- if (-not (Write-BaselineFile -Path $baselinePath -Document $doc -ExpectedIdentity $identity)) {",
+      "independent_reviewers": [
+        "reliability"
+      ],
+      "line": 240,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability"
+      ],
+      "severity": "P1",
+      "suggested_fix": "In Write-BaselineFile, stop before Move-Item and let Invoke-WatchScan append $pending first; call Move-Item only after every Add-WatchNote flush returns. On a note failure, Remove-Item the temp baseline and continue to the next root with the previous baseline untouched. Wrap each root's body so one failure cannot skip later roots or the status line. Assumption: a duplicate note if the process dies after the append and before the move is preferable to a silent miss.",
+      "title": "Baseline commit drops the hit if note write fails",
+      "why_it_matters": "If the hit note cannot be appended after the baseline is replaced, that payload is never noted. The next scan sees a baselined path with the same hash, and classification emits a hit only for an absent path or a new loader literal, so running the scan again does not repair the miss. The same uncaught exception also skips every later root, the toast pass, and the completion status line. Flush the pending notes before Move-Item publishes the new baseline, and if a note write throws, delete the temp baseline and leave the previous file in place so the next scan retries."
+    },
+    {
+      "#": 5,
+      "autofix_class": "gated_auto",
+      "confidence": 100,
+      "evidence": [
+        "src/toast.ps1:114 -- $key = [string]$note.time + '|' + [string]$note.path",
+        "src/collector.ps1:334 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $candidate.product; path = $candidate.path; text = $candidate.text } | Out-Null",
+        "src/collector.ps1:329 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $first.product; path = $first.path; text = $first.text } | Out-Null",
+        "src/scan.ps1:2 -- Set-StrictMode -Version Latest",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts runs after baselines are written and before the status note, with no catch",
+        "Verified on pwsh 7.7: ConvertFrom-Json of a collector hit has properties type, product, path, text only, and [string]$note.time under StrictMode throws PropertyNotFoundException.",
+        "tests/toast.tests.ps1:81 -- the stand-in collector note sets time = '2026-12-30T00:00:00.0000000Z', so the suite never loads a real collector hit"
+      ],
+      "file": "src/toast.ps1",
+      "first_evidence": "src/toast.ps1:114 -- $key = [string]$note.time + '|' + [string]$note.path",
+      "independent_reviewers": [
+        "adversarial"
+      ],
+      "line": 114,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "adversarial"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Write a UTC time on every collector hit, matching scanner hits, and in Invoke-WatchHitToasts read time only when PSObject.Properties contains it (the check Start-DefaultWatchToast already uses). Treat a missing time as an empty dedupe key so an already-written collector line cannot throw.",
+      "title": "Collector hit without time wedges later scans",
+      "why_it_matters": "A collector hit is the event the next scan is supposed to toast. That line has no time field, and the scan runs under StrictMode, so the first collector hit throws PropertyNotFoundException inside the toast pass. Baselines for that run are already written, the status line is not, and every later scheduled scan dies on the same line, so collector hits never toast and later hits in the file are skipped. The toast test plants a collector-shaped note that already has time, so the suite stays green."
+    },
+    {
+      "#": 6,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/baseline.ps1:101 -- return [string]$json.version",
+        "src/baseline.ps1:90 -- if (-not [string]::IsNullOrWhiteSpace($VersionHint)) { return $VersionHint }",
+        "src/baseline.ps1:94 -- if ($leaf -like 'app-*') { return $leaf }",
+        "src/baseline.ps1:104 -- catch {",
+        "src/roots.ps1:119 -- $item.VersionHint = [string]$pkg.Version",
+        "src/scan.ps1:218 -- $token = Get-VersionToken -RootPath $root.Path -IsFile $root.IsFile -VersionHint $root.VersionHint -ReadFailed ([ref]$readFailed)",
+        "tests/collector.tests.ps1:192 -- $versionCatalog = @([pscustomobject]@{ Id = 'tool'; Product = 'Fixture'; Class = 'strict'; Kind = 'file'; Path = $tool })"
+      ],
+      "file": "src/baseline.ps1",
+      "first_evidence": "src/baseline.ps1:101 -- return [string]$json.version",
+      "independent_reviewers": [
+        "testing"
+      ],
+      "line": 101,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "testing"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Add scan-level cases that keep the existing exe FileVersion test. One directory root whose resources\\app\\package.json version changes across two scans must set versionChangedAt and versionWindowStart to the previous scannedAt. One app-* leaf root must use that leaf as the token. One Appx hashtable whose Version changes across two scans must do the same via VersionHint. After a good package.json baseline, replace it with invalid JSON and assert versionToken stays put and versionChangedAt stays empty.",
+      "title": "Directory and Appx version sources are untested",
+      "why_it_matters": "Most watched roots are directories or Appx packages, and the one-hour collector window opens only after Get-VersionToken changes. The only window test copies cmd.exe over itself and reads FileVersion on a Kind=file root, so a broken package.json read, an ignored app-* folder name, a corrupt package.json that should keep the old token, or a dropped Appx VersionHint still passes. Those installs would keep versionChangedAt empty and the collector would ignore a real query after an update."
+    },
+    {
+      "#": 7,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:277 -- $baselines = @(Read-WatchBaselines $StoreRoot)",
+        "src/collector.ps1:172 -- $rows += (Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json)",
+        "src/collector.ps1:294 -- $start = ConvertTo-UtcTime $baseline.versionWindowStart",
+        "src/collector.ps1:314 -- if ($null -ne $DropPrivilege) { & $DropPrivilege } else { Initialize-WatchCollectorNative; [WatchCollectorNative]::DisableSecurityPrivilege() }",
+        "src/collector.ps1:318 -- try { only wraps the note append, after the drop call"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:277 -- $baselines = @(Read-WatchBaselines $StoreRoot)",
+      "independent_reviewers": [
+        "security"
+      ],
+      "line": 277,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "security"
+      ],
+      "severity": "P1",
+      "suggested_fix": "After the audit-policy and SACL queries, enter a try/finally whose finally always calls DisableSecurityPrivilege (or the DropPrivilege hook) before any baseline read. Catch ConvertFrom-Json and ConvertTo-UtcTime failures per file, skip that baseline, and still perform the drop. The tests currently stub the drop with a scriptblock, so also assert the native disable still runs when a baseline file is not JSON.",
+      "title": "CWE-271 baseline parse skips privilege drop",
+      "why_it_matters": "A user who can write the baseline directory can make the elevated collector leave SeSecurityPrivilege enabled for its caller. Read-WatchBaselines runs ConvertFrom-Json on every baselines\\*.json before DisableSecurityPrivilege, and that work is not inside a finally, so invalid JSON throws straight out of Invoke-WatchCollector. A well-formed file with a bad versionWindowStart throws later at ConvertTo-UtcTime, still before the drop. The script entry point only sheds the privilege by exiting; an in-process host that catches the error, which is how the DropPrivilege hook is shaped, keeps audit-policy rights."
+    },
+    {
+      "#": 8,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:300 -- if ($null -eq $cover -or [int]$cover.Days -lt 7 -or [bool]$cover.PriorQuery) { continue }",
+        "tests/collector.tests.ps1:36 -- 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $false; Gap = $false }",
+        "tests/collector.tests.ps1:67 -- $seenCover = @{ 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $true; Gap = $false } }",
+        "tests/collector.tests.ps1:98 -- $downCover = @{ 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $false; Gap = $false; DownFrom = '2026-12-30T12:20:00.0000000Z'; DownTo = '2026-12-30T12:40:00.0000000Z' } }"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:300 -- if ($null -eq $cover -or [int]$cover.Days -lt 7 -or [bool]$cover.PriorQuery) { continue }",
+      "independent_reviewers": [
+        "testing"
+      ],
+      "line": 300,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "testing"
+      ],
+      "severity": "P1",
+      "suggested_fix": "In tests/collector.tests.ps1, clone the quiet-week hit but set Days = 6 for C:\\apps\\claude.exe and assert the alerts file has no type hit. Keep the existing Days = 7 hit so the boundary stays exact.",
+      "title": "Quiet-week coverage below seven days is untested",
+      "why_it_matters": "A watched image can query Cryptography before a quiet week of collector coverage and the suite still passes. Every hit fixture sets Days to 7, and the prior-query and downtime cases also use 7, so deleting the `-lt 7` check still leaves those assertions green. The collector is supposed to skip that hit until coverage is at least seven days with no prior query. Add a Days 6 case on the same quiet identity and expect no hit."
+    },
+    {
+      "#": 9,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/roots.ps1:32 -- $match = [regex]::Match($text, '\"([^\"]+)\"')",
+        "src/roots.ps1:144-148 -- ConvertTo-ProductRoot $unique[0] then Status = 'resolved' with no Test-Path on the target. src/scan.ps1:132-135 then maps a missing inventory to status unseen.",
+        "Installed shims: opencode.cmd's only quote is %dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe (Test-Path false; the same path under the npm directory exists). droid.cmd's first quote is %dp0%\\node.exe (Test-Path false) and the launcher script bin\\droid contains zero quoted .exe paths, while @factory\\cli\\node_modules\\@factory\\cli-win32-x64\\bin\\droid.exe exists."
+      ],
+      "file": "src/roots.ps1",
+      "first_evidence": "src/roots.ps1:32 -- $match = [regex]::Match($text, '\"([^\"]+)\"')",
+      "independent_reviewers": [
+        "correctness"
+      ],
+      "line": 32,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "correctness"
+      ],
+      "severity": "P1",
+      "suggested_fix": "In Resolve-NpmCmdTarget, replace %dp0% and %~dp0 with the .cmd directory and return the first quoted path that passes Test-Path, else $null. Do not mark Kind npm resolved unless that path exists. For npm-launcher, if the resolved script has no quoted exe, use a droid.exe (or <shim>.exe) found under that package's node_modules, which is where @factory/cli-win32-x64\\bin\\droid.exe lives; assumption: the platform binary basename matches the shim.",
+      "title": "Global npm shims never resolve install roots",
+      "why_it_matters": "OpenCode CLI and Factory Droid never get a baseline on a normal npm global install. Resolve-NpmCmdTarget returns the first quoted string with %dp0% unexpanded, so opencode.cmd is marked resolved at the literal path %dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe, which does not exist, and every scan records that strict root as unseen. droid.cmd's first quote is %dp0%\\node.exe, so Resolve-LauncherExecutable fails Test-Path and Factory Droid stays unresolved even though droid.exe is installed; the JS launcher also contains no quoted .exe for that regex. Expand %dp0% to the .cmd directory and accept only a path that exists."
+    },
+    {
+      "#": 10,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/scan.ps1:196 -- foreach ($existingKey in $stale) { [void]$paths.Remove($existingKey) }",
+        "src/classify.ps1:71 -- $absent = $null -eq $Prior",
+        "src/classify.ps1:75 -- if ($absent -and ($extensionHit -or $entropyHit)) { $hit = $true }",
+        "tests/baseline.tests.ps1:42 -- Remove-Item -LiteralPath $app -Recurse -Force",
+        "tests/baseline.tests.ps1:47 -- Assert-True ($null -ne $doc.paths.'snapshot_blob.bin') 'version-stripped key remains'"
+      ],
+      "file": "src/scan.ps1",
+      "first_evidence": "src/scan.ps1:196 -- foreach ($existingKey in $stale) { [void]$paths.Remove($existingKey) }",
+      "independent_reviewers": [
+        "testing"
+      ],
+      "line": 196,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "testing"
+      ],
+      "severity": "P1",
+      "suggested_fix": "Baseline a strict root that contains payload.dll, delete only that file, scan again, and assert the baseline no longer has payload.dll. Recreate payload.dll and assert exactly one new hit for that path. Keep the app-* rename test as the version-stripped identity case.",
+      "title": "Removed payload keys are never proven stale",
+      "why_it_matters": "If a baselined payload path is deleted and later reappears, it should be absent and hit again. Stale keys are removed only by the unseen-key sweep. Tests that delete app-1.0.0 recreate the same version-stripped names, so the key never goes stale. A sweep that stops removing keys leaves the old baselined record in place, the extension rule does not fire, and the re-added file produces no hit."
+    },
+    {
+      "#": 11,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/scan.ps1:75 -- $proc = Start-Process -FilePath $start.FileName -ArgumentList $start.Arguments -Wait -PassThru -WindowStyle Hidden",
+        "src/toast.ps1:122 -- $code = & $Launcher $note",
+        "src/toast.ps1:126 -- Add-WatchNote -StoreRoot $StoreRoot -Record @{",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts -StoreRoot $store -WatchRoots $watchPaths -ProgramsDirectory $programs -Launcher $launcher -Elevated:$elevated",
+        "src/scan.ps1:109 -- $lock = Open-ScanLock $store",
+        "src/scan.ps1:110 -- if ($null -eq $lock) { return @{ Locked = $true; Store = $store } }",
+        "src/store.ps1:28 -- return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)",
+        "src/schedule.ps1:11 -- $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"
+      ],
+      "file": "src/scan.ps1",
+      "first_evidence": "src/scan.ps1:75 -- $proc = Start-Process -FilePath $start.FileName -ArgumentList $start.Arguments -Wait -PassThru -WindowStyle Hidden",
+      "independent_reviewers": [
+        "reliability"
+      ],
+      "line": 75,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability"
+      ],
+      "severity": "P1",
+      "suggested_fix": "In Start-DefaultWatchToast, start the helper without -Wait and call WaitForExit(10000); on timeout, kill the process and return a non-zero code. In Invoke-WatchHitToasts, catch a throwing launcher or shortcut setup, set the result to 'toast not shown', and still append that toast note. Move Invoke-WatchHitToasts to after the scan lock is disposed so a stuck helper cannot block the next baseline.",
+      "title": "Toast errors retry forever and hold the scan lock",
+      "why_it_matters": "A toast helper that throws never appends 'toast not shown', so every later scan starts it again instead of recording the failure once. A helper that does not exit is a detection outage: Start-Process -Wait runs while the scan still holds scan.lock with FileShare.None, and the next run either is ignored by the task setting or returns Locked and writes nothing. Bound the wait, kill the helper on timeout, and on any failure append 'toast not shown' once before releasing the lock."
+    },
+    {
+      "#": 14,
+      "autofix_class": "manual",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:241 -- [WatchCollectorNative]::Close($dir)",
+        "src/collector.ps1:244 -- $handle = [WatchCollectorNative]::OpenForAppend($full)",
+        "src/collector.ps1:52 -- const uint ReparseAndBackup = 0x02200000;",
+        "src/collector.ps1:56 -- return CreateFileW(path, FileAppendData, FileShareRead, IntPtr.Zero, OpenAlways, ReparseAndBackup, IntPtr.Zero);",
+        "src/collector.ps1:52 -- const uint ReparseAndBackup = 0x02200000; which is FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT",
+        "src/collector.ps1:56 -- CreateFileW on the full note path uses those flags, so only the final component is opened without following a reparse point",
+        "tests/collector.tests.ps1:156 -- the junction is created before Invoke-CollectorCase, which does not cover a replacement after Close and before OpenForAppend"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:241 -- [WatchCollectorNative]::Close($dir)",
+      "independent_reviewers": [
+        "security",
+        "adversarial"
+      ],
+      "line": 241,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "security",
+        "adversarial"
+      ],
+      "severity": "P2",
+      "suggested_fix": "Keep each accepted parent handle open and open the next component relative to that handle (NtCreateFile with the parent as RootDirectory, FILE_FLAG_OPEN_REPARSE_POINT, and FILE_FLAG_BACKUP_SEMANTICS), closing the parent only after the child handle is held. Do not call CreateFileW on the full note path after those handles are closed. Keep failing closed when any component is a reparse point.",
+      "title": "Note reparse check closes the directory before append",
+      "why_it_matters": "A user who can rename a parent of the note file can redirect the elevated append into a directory the user could not create. Open-WatchNoteHandle opens each parent with FILE_FLAG_OPEN_REPARSE_POINT, records that it is not a reparse point, then closes the handle; the later CreateFileW walks the full path again. That flag does not pin intermediate junctions, and OPEN_ALWAYS can create alerts.jsonl in the junction target. A junction that stays in place for the whole call is still refused, which is the case the collector test covers. The collector test plants the junction before the call, so it does not cover a replacement after Close. Security ranked the race P2 and adversarial ranked it P1; the swap is not normal usage, so this stays P2."
+    },
+    {
+      "#": 16,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:317 -- if ($handle -eq [IntPtr]::Zero) { return }",
+        "src/collector.ps1:245 -- if ($handle -eq [IntPtr]::new(-1) -or $handle -eq [IntPtr]::Zero) { return [IntPtr]::Zero }",
+        "src/collector.ps1:334 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $candidate.product; path = $candidate.path; text = $candidate.text } | Out-Null",
+        "src/collector.ps1:67 -- public static bool Append(IntPtr handle, byte[] bytes) {",
+        "src/note.ps1:17 -- $stream = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)"
+      ],
+      "file": "src/collector.ps1",
+      "first_evidence": "src/collector.ps1:317 -- if ($handle -eq [IntPtr]::Zero) { return }",
+      "independent_reviewers": [
+        "reliability"
+      ],
+      "line": 317,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability"
+      ],
+      "severity": "P2",
+      "suggested_fix": "Split Open-WatchNoteHandle's result so a reparse still returns without writing, and a CreateFileW failure other than a reparse throws. Check every Add-WatchCollectorLine result and throw if it returns false instead of piping it to Out-Null. Assumption: the external elevated host retries when this function throws, which a silent return cannot trigger.",
+      "title": "Failed collector append is ignored",
+      "why_it_matters": "A qualifying Cryptography query produces no note when the alert file is busy or the write does not finish, and the run still returns as if it finished. A sharing violation comes back as the same IntPtr.Zero as a refused reparse, and a short WriteFile is discarded with Out-Null, so the caller cannot tell a dropped hit from a deliberate no-write and has no signal to submit those events again. Keep the reparse refusal silent, and fail the run when the open is a lock or the append does not write the whole line."
+    },
+    {
+      "#": 17,
+      "autofix_class": "gated_auto",
+      "confidence": 75,
+      "evidence": [
+        "src/note.ps1:34 -- $notes += ($line | ConvertFrom-Json)",
+        "src/toast.ps1:105 -- $notes = @(Get-WatchNotes $StoreRoot)",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts -StoreRoot $store -WatchRoots $watchPaths -ProgramsDirectory $programs -Launcher $launcher -Elevated:$elevated",
+        "src/scan.ps1:255 -- Add-WatchNote -StoreRoot $store -Record @{"
+      ],
+      "file": "src/note.ps1",
+      "first_evidence": "src/note.ps1:34 -- $notes += ($line | ConvertFrom-Json)",
+      "independent_reviewers": [
+        "reliability"
+      ],
+      "line": 34,
+      "owner": "downstream-resolver",
+      "pre_existing": false,
+      "requires_verification": true,
+      "reviewers": [
+        "reliability"
+      ],
+      "severity": "P2",
+      "suggested_fix": "In Get-WatchNotes, wrap each ConvertFrom-Json in try/catch and continue past a line that does not parse. Leave readable hit and toast lines in the returned list so Invoke-WatchHitToasts can still record 'toast not shown' or 'shown' and the scan can append its status line.",
+      "title": "One bad note line fails every later scan",
+      "why_it_matters": "One torn or non-JSON line in alerts.jsonl makes the toast pass throw before it records anything. The scan then never writes the toast result or the completion status line, and the bad line is still there on the next run, so toast and status stay wedged while baselines keep moving. Skip unreadable lines and continue so one torn append cannot fail every later scan."
+    }
+  ],
+  "coverage": {
+    "sentences": [
+      "adversarial lens: in-process fallback (cross-model peer not run: jobs-root ACL could not be hardened; refusing a root whose privacy is unverified).",
+      "0 findings suppressed by confidence. Malformed findings: 0. Malformed returns: 0. Pre-existing findings: 0.",
+      "first_evidence_backfilled: 28. The reconciled mechanics pass added no further quote recoveries.",
+      "Mode-aware demotion: 11 single-reviewer P2/P3 findings left the primary set (7 residual risks, 4 testing gaps).",
+      "Semantic merges: malformed asar (#2, reliability and adversarial), privilege struct (#3, security and adversarial), and the note reparse race (#14, security and adversarial, kept at P2). Same-model agreement did not raise confidence. No adversarial-<provider> artifact recorded independence_verified.",
+      "Validator skip count: 0. No finding has an ordinary reviewer plus an adversarial-<provider> reviewer whose artifact records independence_verified true.",
+      "No review policy was staged (review_policy.path is null).",
+      "Rejected claims with no worthwhile consequence: 0. Settlement conflicts discarded: 0. Protected-artifact discards: 0."
+    ],
+    "peer_outcome": "in-process-fallback",
+    "peer_artifact": null,
+    "peer_coverage": "adversarial lens: in-process fallback (cross-model peer not run: jobs-root ACL could not be hardened; refusing a root whose privacy is unverified).",
+    "suppressed_by_confidence": {},
+    "suppressed_findings_discarded": 0,
+    "malformed_findings": 0,
+    "malformed_returns": 0,
+    "first_evidence_backfilled": 28,
+    "mode_aware_demotion_count": 11,
+    "validator_skip_count": 0,
+    "rejected_count": 0,
+    "coverage_notes": [
+      "project standards: not run (no applicable standards files)",
+      "scope: standalone current branch feat/coding-app-watch; no parent branch and no remote; review base is empty commit 0a695873e3b2f487d47c09def98b2ce24799043d so the whole history is in the diff",
+      "uncounted file tests/fixtures/umber/sample.asar (binary); size_band large; exec_nontest_lines 1351; changed_lines 2171",
+      "no REVIEW.md at the empty base",
+      "declared packs: none",
+      "adversarial lens: in-process fallback (cross-model peer not run: jobs-root ACL could not be hardened; refusing a root whose privacy is unverified). The ACL was not relaxed. A same-route retry failed the same way.",
+      "host family grok; requested route codex; no model or effort override. No content was sent.",
+      "testing reviewer was not given a worktree because this session's workspace is a different checkout; it was told to scratch-copy before any mutation",
+      "all seven local reviewers inherit the session model because this host's spawn tool has no model override",
+      "fast pass: no urgent candidate; mode:agent suppressed the preliminary block"
+    ]
+  }
+}

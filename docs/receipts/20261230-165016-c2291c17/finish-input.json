@@ -1,0 +1,89 @@
+{
+  "run_id": "20261230-165016-c2291c17",
+  "run_dir": "C:\\Users\\kimba\\AppData\\Local\\Temp\\compound-engineering-197611\\ce-code-review\\20261230-165016-c2291c17",
+  "skill_dir": "C:\\Users\\kimba\\Documents\\GitHub\\luke-agents\\_LUKE\\ce-code-review",
+  "docs_root": "C:\\Users\\kimba\\Documents\\GitHub\\coding-app-watch\\docs",
+  "mode": { "agent": true, "apply_local": false, "grouping": "auto", "depth": "full" },
+  "invocation": {
+    "arguments": "mode:agent plan:C:\\Users\\kimba\\docs\\plans\\2026-12-30-1535-feat-coding-app-watch-plan.md base:0a695873e3b2f487d47c09def98b2ce24799043d",
+    "constraints": [
+      "Do not edit the plan during ce-work.",
+      "Do not uninstall C:\\Program Files\\cursor. Grok Build is one product and that path is part of it.",
+      "Do not enable audit policy, show a live toast, turn on WMI Trace, write a live SACL, or register a real scheduled task during tests.",
+      "Do not push or open a PR. There is no remote.",
+      "mode:agent does not apply fixes."
+    ]
+  },
+  "scope": {
+    "mode": "standalone",
+    "base": "0a695873e3b2f487d47c09def98b2ce24799043d",
+    "diff_a": "0a695873e3b2f487d47c09def98b2ce24799043d",
+    "diff_b": null,
+    "pr": { "number": null, "url": null, "title": null, "body": null, "base_ref_name": null, "head_ref_oid": null, "head_ref": null, "base_ref": null, "has_prior_comments": false },
+    "branch": "feat/coding-app-watch",
+    "head_sha": "093f455313c3074082307561a96fb93f5c27031f",
+    "files": "C:\\Users\\kimba\\AppData\\Local\\Temp\\compound-engineering-197611\\ce-code-review\\20261230-165016-c2291c17\\files.txt",
+    "diff": "C:\\Users\\kimba\\AppData\\Local\\Temp\\compound-engineering-197611\\ce-code-review\\20261230-165016-c2291c17\\full.diff",
+    "tree_is_reviewed_head": true,
+    "untracked_excluded": []
+  },
+  "intent": {
+    "summary": "A local PowerShell watcher baselines named coding-app install roots and appends a local note, plus a best-effort text toast, when a strict root gains a high-entropy or named-extension payload or a new loader literal. An elevated collector appends a note when a watched image queries HKLM\\SOFTWARE\\Microsoft\\Cryptography inside the hour after a version change, and only after a quiet week of collector coverage. The watcher does not block apps, send data off the machine, enable audit policy, or treat the note as a command channel.",
+    "confidence": "explicit"
+  },
+  "plan": {
+    "path": "C:\\Users\\kimba\\docs\\plans\\2026-12-30-1535-feat-coding-app-watch-plan.md",
+    "source": "explicit",
+    "requirements": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15", "R16"],
+    "implementation_units": ["U1", "U2", "U3", "U4"],
+    "settled_decisions": [
+      {"id": "KD1", "class": "user-directed", "decision": "Grok Build is one product covering C:\\Program Files\\cursor and C:\\Users\\kimba\\.grok", "rejected": "two watch entries"},
+      {"id": "KD2", "class": "user-approved", "decision": "The file check comes before the identity check", "rejected": "building both at once"},
+      {"id": "KD3", "class": "user-approved", "decision": "Alerts stay on this PC", "rejected": "sending alerts to a server"},
+      {"id": "KD4", "class": "user-approved", "decision": "A hit is a note and a best-effort toast. The watched app keeps running", "rejected": "blocking the update or killing the app"},
+      {"id": "KD5", "class": "user-approved", "decision": "Grok Bot is not a watch entry", "rejected": "including Grok Bot"}
+    ]
+  },
+  "roster": {
+    "selected": [
+      {"reviewer": "correctness", "tier": "session", "reason": "always-on"},
+      {"reviewer": "testing", "tier": "session", "reason": "fixture suite is the proof of the file and identity rules"},
+      {"reviewer": "maintainability", "tier": "session", "reason": "about 1350 lines of new production PowerShell across new modules"},
+      {"reviewer": "simplification", "tier": "session", "reason": "new scanner, collector, and toast surface"},
+      {"reviewer": "security", "tier": "session", "reason": "elevated collector drops a privilege and writes a note without following reparse points"},
+      {"reviewer": "reliability", "tier": "session", "reason": "locked scan, torn read, and 15-minute interactive task must fail closed"},
+      {"reviewer": "adversarial", "tier": "session", "reason": "in-process fallback after the cross-model job did not start"}
+    ],
+    "standards": { "criteria": [], "fallback_named": false, "not_run_reason": "project standards: not run (no applicable standards files)" },
+    "packs": { "roots": [], "errors": [], "warnings": [] }
+  },
+  "collection": {
+    "returns": "C:\\Users\\kimba\\AppData\\Local\\Temp\\compound-engineering-197611\\ce-code-review\\20261230-165016-c2291c17\\raw-returns.json",
+    "unstructured_returns": [],
+    "failed_reviewers": [],
+    "bound_exceeded": [],
+    "fast_pass": { "emitted_preliminary": false, "candidates": [] }
+  },
+  "peer": {
+    "selected": true,
+    "target": "codex",
+    "route": "codex",
+    "preference_source": "default",
+    "outcome": "in-process-fallback",
+    "artifact": null,
+    "coverage": "adversarial lens: in-process fallback (cross-model peer not run: jobs-root ACL could not be hardened; refusing a root whose privacy is unverified)"
+  },
+  "review_policy": { "path": null, "sources": [] },
+  "coverage_notes": [
+    "project standards: not run (no applicable standards files)",
+    "scope: standalone current branch feat/coding-app-watch; no parent branch and no remote; review base is empty commit 0a695873e3b2f487d47c09def98b2ce24799043d so the whole history is in the diff",
+    "uncounted file tests/fixtures/umber/sample.asar (binary); size_band large; exec_nontest_lines 1351; changed_lines 2171",
+    "no REVIEW.md at the empty base",
+    "declared packs: none",
+    "adversarial lens: in-process fallback (cross-model peer not run: jobs-root ACL could not be hardened; refusing a root whose privacy is unverified). The ACL was not relaxed. A same-route retry failed the same way.",
+    "host family grok; requested route codex; no model or effort override. No content was sent.",
+    "testing reviewer was not given a worktree because this session's workspace is a different checkout; it was told to scratch-copy before any mutation",
+    "all seven local reviewers inherit the session model because this host's spawn tool has no model override",
+    "fast pass: no urgent candidate; mode:agent suppressed the preliminary block"
+  ]
+}

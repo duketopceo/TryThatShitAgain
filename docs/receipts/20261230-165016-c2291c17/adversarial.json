@@ -1,0 +1,115 @@
+{
+  "reviewer": "adversarial",
+  "findings": [
+    {
+      "title": "Collector hit without time wedges later scans",
+      "severity": "P1",
+      "file": "src/toast.ps1",
+      "line": 114,
+      "why_it_matters": "A collector hit is the event the next scan is supposed to toast. That line has no time field, and the scan runs under StrictMode, so the first collector hit throws PropertyNotFoundException inside the toast pass. Baselines for that run are already written, the status line is not, and every later scheduled scan dies on the same line, so collector hits never toast and later hits in the file are skipped. The toast test plants a collector-shaped note that already has time, so the suite stays green.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Write a UTC time on every collector hit, matching scanner hits, and in Invoke-WatchHitToasts read time only when PSObject.Properties contains it (the check Start-DefaultWatchToast already uses). Treat a missing time as an empty dedupe key so an already-written collector line cannot throw.",
+      "confidence": 100,
+      "evidence": [
+        "src/toast.ps1:114 -- $key = [string]$note.time + '|' + [string]$note.path",
+        "src/collector.ps1:334 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $candidate.product; path = $candidate.path; text = $candidate.text } | Out-Null",
+        "src/collector.ps1:329 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $first.product; path = $first.path; text = $first.text } | Out-Null",
+        "src/scan.ps1:2 -- Set-StrictMode -Version Latest",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts runs after baselines are written and before the status note, with no catch",
+        "Verified on pwsh 7.7: ConvertFrom-Json of a collector hit has properties type, product, path, text only, and [string]$note.time under StrictMode throws PropertyNotFoundException.",
+        "tests/toast.tests.ps1:81 -- the stand-in collector note sets time = '2026-12-30T00:00:00.0000000Z', so the suite never loads a real collector hit"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Privilege drop leaves SeSecurityPrivilege enabled",
+      "severity": "P1",
+      "file": "src/collector.ps1",
+      "line": 97,
+      "why_it_matters": "The elevated collector is supposed to turn SeSecurityPrivilege off before it opens the note. WatchTokenPrivileges is sequential with a long LUID, so the LUID is marshaled at offset 8 and Attributes at offset 16; native TOKEN_PRIVILEGES puts the LUID at offset 4 and Attributes at offset 12. AdjustTokenPrivileges therefore disables a different LUID, SeSecurityPrivilege stays enabled through the note write, and the process still holds it when Invoke-WatchCollector returns to its elevated host. The collector test never calls DisableSecurityPrivilege; it injects a script block that clears a local flag.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Lay WatchTokenPrivileges out with Pack = 4 and an 8-byte LUID split into uint LowPart and int HighPart so Attributes lands at offset 12. After AdjustTokenPrivileges, require a true return and GetLastWin32Error() of 0, and do not open the note if SeSecurityPrivilege is still enabled. Point the collector test at DisableSecurityPrivilege instead of the stand-in flag.",
+      "confidence": 100,
+      "evidence": [
+        "src/collector.ps1:97 -- public long Luid;",
+        "src/collector.ps1:94 -- [StructLayout(LayoutKind.Sequential)] public struct WatchTokenPrivileges",
+        "src/collector.ps1:80 -- AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);",
+        "src/collector.ps1:314 -- else branch calls [WatchCollectorNative]::DisableSecurityPrivilege() after the event loop and before Open-WatchNoteHandle",
+        "Probed the same struct with Marshal.OffsetOf: size 24, Luid at 8, Attributes at 16. Native TOKEN_PRIVILEGES is 16 bytes with the LUID at 4 and Attributes at 12.",
+        "tests/collector.tests.ps1:175 -- DropPrivilege script block sets $priv.Enabled = $false and the assertion reads that flag, not the process token"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Closed directory check lets a junction steal the append",
+      "severity": "P1",
+      "file": "src/collector.ps1",
+      "line": 241,
+      "why_it_matters": "The elevated note write is supposed to refuse a reparse point. The walk opens each ancestor, records the reparse bit, and closes that handle before it opens alerts.jsonl. FILE_FLAG_OPEN_REPARSE_POINT applies only to the final component, so a junction swapped onto the alerts directory in that gap is followed and the elevated process appends the hit line to the target. The same user can replace that directory because the store is user-writable, and the existing test only plants the junction before the call.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Keep the last non-reparse parent handle open and create the note with a relative open from that handle (NtCreateFile or an equivalent), so the path cannot change after the check. If that API is unavailable, reopen the parent after OpenForAppend and abort unless the directory file id still matches the checked handle.",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:241 -- [WatchCollectorNative]::Close($dir)",
+        "src/collector.ps1:244 -- $handle = [WatchCollectorNative]::OpenForAppend($full)",
+        "src/collector.ps1:52 -- const uint ReparseAndBackup = 0x02200000; which is FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT",
+        "src/collector.ps1:56 -- CreateFileW on the full note path uses those flags, so only the final component is opened without following a reparse point",
+        "tests/collector.tests.ps1:156 -- the junction is created before Invoke-CollectorCase, which does not cover a replacement after Close and before OpenForAppend"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "One bad asar entry skips every later root",
+      "severity": "P1",
+      "file": "src/asar.ps1",
+      "line": 28,
+      "why_it_matters": "A header that parses, with an entry whose size or offset runs past the archive, throws from Array.Copy. The scan has no catch around that call, so the throw leaves the root loop, skips every catalog root ordered after the archive, and never reaches the toast pass. Roots already written stay baselined, and the next run throws in the same place, so the payload in that archive and everything after it stays invisible. A null return is already treated as preserve-and-continue; the throw never becomes that null.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Catch the copy failure inside Read-AsarEntries and return null, which Invoke-WatchScan already preserves and then continues past. Do not let one archive abort later roots or the toast pass.",
+      "confidence": 100,
+      "evidence": [
+        "src/asar.ps1:28 -- [Array]::Copy($Bytes, $dataAt + $offset, $slice, 0, $size)",
+        "src/asar.ps1:25 -- $size = [int]$value.size and $offset = [int]$value.offset are taken from the header with no bounds check against $Bytes.Length",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes sits in the root loop with no try",
+        "src/scan.ps1:163 -- a null entry list is preserved and the file loop continues; an exception never reaches that branch",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts is after the root loop, so the exception skips it"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "First enumerated exe opens the wrong version hour",
+      "severity": "P2",
+      "file": "src/baseline.ps1",
+      "line": 113,
+      "why_it_matters": "Directory roots that have no package.json version bind the cryptography window to whichever exe Get-ChildItem returns first. A helper bump then opens the hour, and a real product update that does not change that first file never opens it, so the collector alerts the wrong interval or stays silent. Enumeration order is not the product identity, and several strict path roots are directories of binaries rather than a single file.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "When package.json has no version, choose an exe whose base name matches the catalog id or the directory name, and do not call the window open when more than one exe remains. Leave Kind file roots on the root path itself, which already happens.",
+      "confidence": 75,
+      "evidence": [
+        "src/baseline.ps1:113 -- if ($named.Count -ge 1) { $exe = $named[0].FullName }",
+        "src/baseline.ps1:112 -- $named = @(Get-ChildItem -LiteralPath $probe -Filter *.exe -File -ErrorAction SilentlyContinue)",
+        "src/baseline.ps1:115 -- $version = [string](Get-Item -LiteralPath $exe).VersionInfo.FileVersion is the token stored for the window",
+        "src/scan.ps1:220 -- a token that differs from the stored token sets versionChangedAt and versionWindowStart",
+        "src/roots.ps1:13 -- Antigravity CLI, Antigravity IDE, Grok Build terminal, and Devin are directory path roots with no VersionHint"
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "AuditQuerySystemPolicy is imported as a 4-byte bool at src/collector.ps1:43 while advapi32 returns a 1-byte BOOLEAN. No test calls the live query, so a dirty high byte on failure is unverified; the null-buffer check would still fail closed if the out pointer stays zero.",
+    "Add-WatchNote opens alerts.jsonl with FileShare.Read and the collector opens it with FileShareRead, and the collector does not take Open-ScanLock, so a scan append and a collector append can run at the same time."
+  ],
+  "testing_gaps": [
+    "Every Invoke-CollectorCase call passes Policy and AcePresent, so Test-WatchPolicyReady and Test-WatchAceReady never call AuditQuerySystemPolicy or the live SACL read. A live reader that started returning ready on failure would stay green."
+  ]
+}

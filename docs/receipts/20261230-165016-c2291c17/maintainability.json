@@ -1,0 +1,68 @@
+{
+  "reviewer": "maintainability",
+  "findings": [
+    {
+      "title": "Duplicated SHA256 digest formatting",
+      "severity": "P2",
+      "file": "src/classify.ps1",
+      "line": 93,
+      "why_it_matters": "A later scan appends a content-change log only when the digest stored last time differs from a new digest of the same bytes. Loose files store the digest from Read-SharedBytes and compare it with Get-ContentHash, two copies of the same SHA256-to-hex formatting. Changing dashes, casing, or the hashed buffer in only one copy makes every later edit of a baselined file either always log or never log. Move Get-ContentHash into baseline.ps1 and call it from Read-SharedBytes so one formatter owns the string the log branch compares.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Move Get-ContentHash from src/classify.ps1 into src/baseline.ps1 and replace the inline formatting at baseline.ps1:49-52 with $digest = Get-ContentHash $buffer. Leave classify.ps1's call sites unchanged. Assumption: hosts that dot-source classify.ps1 also dot-source baseline.ps1 first, which tests/run.ps1 already does (baseline.ps1 then classify.ps1). Do not share the helper with collector.ps1; collector tests forbid loading another repo script.",
+      "confidence": 100,
+      "evidence": [
+        "src/classify.ps1:93 -- try { return ([BitConverter]::ToString($hash.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }",
+        "src/baseline.ps1:51 -- $digest = ([BitConverter]::ToString($hash.ComputeHash($buffer))).Replace('-', '').ToLowerInvariant()",
+        "src/classify.ps1:77 -- elseif ($known -and $null -ne $priorHash -and $priorHash -ne (Get-ContentHash $Bytes) -and $newLiterals.Count -eq 0) { $log = $true }",
+        "src/scan.ps1:182 -- $paths[$key] = New-ClassifiedRecord $class $read.Bytes $read.Entropy $read.Sha256"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Fowler: Data Clumps in path records",
+      "severity": "P2",
+      "file": "src/scan.ps1",
+      "line": 21,
+      "why_it_matters": "The next scan classifies a path from the record Copy-BaselineRecord kept, not from the object written on the previous pass. That copier, New-ClassifiedRecord, and the unseen-file literal each spell the same seven keys. They match today, but the copier is an allowlist, so a field added or renamed in only one writer is dropped before the next classification and hit or log decisions run on a partial record. One New-WatchPathRecord should be the only place those keys are written.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Add New-WatchPathRecord in src/scan.ps1 returning state, sha256, length, entropy, literals, stringScan, and marker. Implement Copy-BaselineRecord and New-ClassifiedRecord by calling it, and replace the unseen literal at scan.ps1:153-156 with the same function (state 'unseen', null digests, empty literals). Do not add fields.",
+      "confidence": 75,
+      "evidence": [
+        "src/scan.ps1:21 -- state = [string]$Value.state",
+        "src/scan.ps1:20-27 -- return @{ state, sha256 = $sha, length = $length, entropy = $entropy, literals = $literals, stringScan = $stringScan, marker = $marker }",
+        "src/scan.ps1:34-40 -- state = 'baselined'; sha256 = $Sha256; length = [int64]$Bytes.LongLength; entropy = $Entropy; literals = @($Class.Literals); stringScan = $Class.StringScan; marker = $Class.Marker",
+        "src/scan.ps1:154 -- state = 'unseen'; sha256 = $null; length = $null; entropy = $null"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Shared test helpers tied to file order",
+      "severity": "P2",
+      "file": "tests/run.ps1",
+      "line": 17,
+      "why_it_matters": "The suite loader dot-sources every tests/*.tests.ps1 file in directory order and does not define shared fixtures first. New-TestStore, New-Bytes, and the TestCount reset live in baseline.tests.ps1, while the classify, collector, and toast files call them at dot-source time. A listing that returns another test file first, or a new file that sorts ahead of baseline.tests.ps1, throws at the first New-TestStore call and the run never reaches an assertion. Move those definitions into tests/assert.ps1, which run.ps1 already loads before the test files.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Move New-TestStore, New-Bytes, and $script:TestCount = 0 from tests/baseline.tests.ps1 into tests/assert.ps1. Leave the scenario body in baseline.tests.ps1. Do not rely on Get-ChildItem order.",
+      "confidence": 75,
+      "evidence": [
+        "tests/run.ps1:17 -- Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.tests.ps1' | ForEach-Object {",
+        "tests/baseline.tests.ps1:4 -- function New-TestStore {",
+        "tests/classify.tests.ps1:78 -- $tree = New-TestStore",
+        "tests/collector.tests.ps1:4 -- $store = New-TestStore",
+        "tests/run.ps1:14 -- . (Join-Path $PSScriptRoot 'assert.ps1')"
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "ConvertTo-BaselineKey (src/baseline.ps1:10-13) and ConvertTo-ImageIdentity (src/collector.ps1:118-121) both drop the first app-* segment, but tests/collector.tests.ps1 forbids the collector from dot-sourcing another repo script, so the copies cannot share a helper. Editing only one stripper makes a versioned image miss its baseline and drop a Cryptography hit.",
+    "src/scan.ps1:205-214 repeats ToUniversalTime for versionChangedAt, versionWindowStart, and scannedAt, while ConvertTo-UtcTime (src/collector.ps1:107-108) treats DateTimeKind.Unspecified as UTC. The collector isolation rule blocks sharing the function. A one-sided edit can store a window boundary the collector reads differently. The DateTime kind ConvertFrom-Json actually produces on the scan host was not checked."
+  ],
+  "testing_gaps": []
+}

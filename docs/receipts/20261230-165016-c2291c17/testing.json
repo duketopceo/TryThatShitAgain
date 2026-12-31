@@ -1,0 +1,155 @@
+{
+  "reviewer": "testing",
+  "findings": [
+    {
+      "title": "Quiet-week coverage below seven days is untested",
+      "severity": "P1",
+      "file": "src/collector.ps1",
+      "line": 300,
+      "why_it_matters": "A watched image can query Cryptography before a quiet week of collector coverage and the suite still passes. Every hit fixture sets Days to 7, and the prior-query and downtime cases also use 7, so deleting the `-lt 7` check still leaves those assertions green. The collector is supposed to skip that hit until coverage is at least seven days with no prior query. Add a Days 6 case on the same quiet identity and expect no hit.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "In tests/collector.tests.ps1, clone the quiet-week hit but set Days = 6 for C:\\apps\\claude.exe and assert the alerts file has no type hit. Keep the existing Days = 7 hit so the boundary stays exact.",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:300 -- if ($null -eq $cover -or [int]$cover.Days -lt 7 -or [bool]$cover.PriorQuery) { continue }",
+        "tests/collector.tests.ps1:36 -- 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $false; Gap = $false }",
+        "tests/collector.tests.ps1:67 -- $seenCover = @{ 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $true; Gap = $false } }",
+        "tests/collector.tests.ps1:98 -- $downCover = @{ 'C:\\apps\\claude.exe' = @{ Days = 7; PriorQuery = $false; Gap = $false; DownFrom = '2026-12-30T12:20:00.0000000Z'; DownTo = '2026-12-30T12:40:00.0000000Z' } }"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Directory and Appx version sources are untested",
+      "severity": "P1",
+      "file": "src/baseline.ps1",
+      "line": 101,
+      "why_it_matters": "Most watched roots are directories or Appx packages, and the one-hour collector window opens only after Get-VersionToken changes. The only window test copies cmd.exe over itself and reads FileVersion on a Kind=file root, so a broken package.json read, an ignored app-* folder name, a corrupt package.json that should keep the old token, or a dropped Appx VersionHint still passes. Those installs would keep versionChangedAt empty and the collector would ignore a real query after an update.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Add scan-level cases that keep the existing exe FileVersion test. One directory root whose resources\\app\\package.json version changes across two scans must set versionChangedAt and versionWindowStart to the previous scannedAt. One app-* leaf root must use that leaf as the token. One Appx hashtable whose Version changes across two scans must do the same via VersionHint. After a good package.json baseline, replace it with invalid JSON and assert versionToken stays put and versionChangedAt stays empty.",
+      "confidence": 75,
+      "evidence": [
+        "src/baseline.ps1:101 -- return [string]$json.version",
+        "src/baseline.ps1:90 -- if (-not [string]::IsNullOrWhiteSpace($VersionHint)) { return $VersionHint }",
+        "src/baseline.ps1:94 -- if ($leaf -like 'app-*') { return $leaf }",
+        "src/baseline.ps1:104 -- catch {",
+        "src/roots.ps1:119 -- $item.VersionHint = [string]$pkg.Version",
+        "src/scan.ps1:218 -- $token = Get-VersionToken -RootPath $root.Path -IsFile $root.IsFile -VersionHint $root.VersionHint -ReadFailed ([ref]$readFailed)",
+        "tests/collector.tests.ps1:192 -- $versionCatalog = @([pscustomobject]@{ Id = 'tool'; Product = 'Fixture'; Class = 'strict'; Kind = 'file'; Path = $tool })"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Removed payload keys are never proven stale",
+      "severity": "P1",
+      "file": "src/scan.ps1",
+      "line": 196,
+      "why_it_matters": "If a baselined payload path is deleted and later reappears, it should be absent and hit again. Stale keys are removed only by the unseen-key sweep. Tests that delete app-1.0.0 recreate the same version-stripped names, so the key never goes stale. A sweep that stops removing keys leaves the old baselined record in place, the extension rule does not fire, and the re-added file produces no hit.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Baseline a strict root that contains payload.dll, delete only that file, scan again, and assert the baseline no longer has payload.dll. Recreate payload.dll and assert exactly one new hit for that path. Keep the app-* rename test as the version-stripped identity case.",
+      "confidence": 75,
+      "evidence": [
+        "src/scan.ps1:196 -- foreach ($existingKey in $stale) { [void]$paths.Remove($existingKey) }",
+        "src/classify.ps1:71 -- $absent = $null -eq $Prior",
+        "src/classify.ps1:75 -- if ($absent -and ($extensionHit -or $entropyHit)) { $hit = $true }",
+        "tests/baseline.tests.ps1:42 -- Remove-Item -LiteralPath $app -Recurse -Force",
+        "tests/baseline.tests.ps1:47 -- Assert-True ($null -ne $doc.paths.'snapshot_blob.bin') 'version-stripped key remains'"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Later binary asar entries never produce a hit",
+      "severity": "P2",
+      "file": "src/scan.ps1",
+      "line": 172,
+      "why_it_matters": "A new .dll or high-entropy file packed into app.asar after the first completed scan should append a hit. The suite does hit a changed loader.js inside an asar, and it does hit umber-finch.bin written beside the archive, but it never adds a payload-shaped asar entry on a later scan. packed.dat is scanned once, while the first scan forces Hit false for every file. Stopping classification of non-text asar entries, or passing a zero length into the entropy check, would leave the current assertions green.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "After the existing first asar scan, rewrite app.asar so it gains a payload.dll entry, scan again, and assert one hit whose path contains payload.dll. Keep the loader.js literal hit and the loose umber-finch.bin hit as separate cases.",
+      "confidence": 75,
+      "evidence": [
+        "src/scan.ps1:172 -- $class = Invoke-WatchClassify -Name $entry.Name -Bytes $entry.Bytes -Entropy $entryEntropy -Length ([int64]$entry.Bytes.LongLength) -Prior $prior -FirstRootScan:$firstRootScan -AsarEntry:$true",
+        "src/classify.ps1:74 -- if (-not $FirstRootScan -and $marker -ne 'excluded') {",
+        "tests/classify.tests.ps1:109 -- [IO.File]::WriteAllBytes((Join-Path $app2 'umber-finch.bin'), $umber)",
+        "tests/classify.tests.ps1:110 -- [IO.File]::WriteAllBytes((Join-Path $app2 'app.asar'), (New-AsarBytes @{ 'loader.js' = $loader3 }))",
+        "tests/classify.tests.ps1:167 -- Invoke-PathScan $packedStore $packedRoot",
+        "tests/classify.tests.ps1:175 -- Assert-Equal 0 @((Get-WatchNotes $packedStore) | Where-Object { $_.type -eq 'hit' }).Count 'compressed entry is not a hit'"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Collector ready negatives share one failing fixture",
+      "severity": "P2",
+      "file": "tests/collector.tests.ps1",
+      "line": 43,
+      "why_it_matters": "A ready policy with the audit ACE missing, or success auditing plus failure auditing, should write one \"signal is off\" line and no hit. The only negative fixture sets Success to false and AcePresent to false together. Deleting either conjunct of the ready check leaves that test green, and the hit fixtures pass both checks as true, so they do not notice the deletion either. Failure auditing alone is never set.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Split the off case into two scans of the same quiet event: Policy Success true and Failure false with AcePresent false, and Policy Success true and Failure true with AcePresent true. Each must match the existing single \"signal is off\" line and zero hits. Leave one both-ready hit in place.",
+      "confidence": 75,
+      "evidence": [
+        "tests/collector.tests.ps1:43 -- Invoke-CollectorCase $off @($fixture) $script:QuietCover @{ Success = $false; Failure = $false } $false",
+        "src/collector.ps1:276 -- $ready = (Test-WatchPolicyReady $Policy) -and (Test-WatchAceReady $AcePresent)",
+        "src/collector.ps1:204 -- return ([bool]$Policy.Success -and -not [bool]$Policy.Failure)",
+        "src/collector.ps1:209 -- if ($null -ne $AcePresent) { return [bool]$AcePresent }"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Privilege test bypasses DisableSecurityPrivilege",
+      "severity": "P2",
+      "file": "src/collector.ps1",
+      "line": 314,
+      "why_it_matters": "The suite reports that SeSecurityPrivilege is disabled before the note opens, but the test passes DropPrivilege and BeforeNoteOpen, so the production else branch never runs. Moving DisableSecurityPrivilege below Open-WatchNoteHandle still passes. The script entry point only passes StoreRoot, which is the branch the test does not execute. The note file can be opened while the privilege is still enabled and no check fails.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Remove the DropPrivilege and BeforeNoteOpen parameters. Call a script function from the production branch, for example Disable-WatchSecurityPrivilege, and have the test replace that function so it records a flag. Invoke Invoke-WatchCollector with the event fixtures and no privilege hooks, and assert the flag was set before Open-WatchNoteHandle returns.",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:314 -- if ($null -ne $DropPrivilege) { & $DropPrivilege } else { Initialize-WatchCollectorNative; [WatchCollectorNative]::DisableSecurityPrivilege() }",
+        "src/collector.ps1:315 -- if ($null -ne $BeforeNoteOpen) { & $BeforeNoteOpen }",
+        "src/collector.ps1:316 -- $handle = Open-WatchNoteHandle $NotePath",
+        "tests/collector.tests.ps1:175 -- Invoke-CollectorCase $privStore @($fixture) $script:QuietCover @{ Success = $true; Failure = $false } $true 100 { $priv.Enabled = $false } { $script:PrivilegeAtOpen = $priv.Enabled }",
+        "tests/collector.tests.ps1:176 -- Assert-Equal $false $script:PrivilegeAtOpen 'the security privilege is disabled before the note open'",
+        "src/collector.ps1:343 -- Invoke-WatchCollector -StoreRoot $StoreRoot"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Live watch catalog is never asserted",
+      "severity": "P2",
+      "file": "src/roots.ps1",
+      "line": 14,
+      "why_it_matters": "The paths this watcher actually scans are Get-WatchCatalog, including Grok Build at C:\\Program Files\\cursor and the quiet .grok tree. Every test passes its own catalog object, and the quiet-tree test rebuilds a lookalike by hand. Removing the cursor root or adding a Grok Bot root does not fail the suite. A collector fixture mentions GrokBot.exe only as an image outside an empty coverage map, which does not read the catalog.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Add one test that calls Get-WatchCatalog and asserts the id, class, kind, and path rows, including grok-editor at C:\\Program Files\\cursor, grok-other quiet under .grok, and no row whose product, id, or path contains GrokBot. Do not compare a second hardcoded list unless that call is the source of the assertion.",
+      "confidence": 75,
+      "evidence": [
+        "src/roots.ps1:14 -- [pscustomobject]@{ Id = 'grok-editor'; Product = 'Grok Build'; RootName = 'editor'; Class = 'strict'; Kind = 'path'; Path = 'C:\\Program Files\\cursor' }",
+        "src/roots.ps1:16 -- [pscustomobject]@{ Id = 'grok-other'; Product = 'Grok Build'; RootName = 'other'; Class = 'quiet'; Kind = 'path'; Path = (Join-Path $env:USERPROFILE '.grok') }",
+        "tests/collector.tests.ps1:76 -- (New-EventXml '2026-12-30T12:30:00.0000000Z' '\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Cryptography' '0x1' 'C:\\Users\\kimba\\AppData\\Local\\GrokBot\\GrokBot.exe'),",
+        "grep of *.ps1 shows Get-WatchCatalog defined in src/roots.ps1 and used only as the default Catalog parameter; no test calls it"
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [],
+  "testing_gaps": [
+    "npm-launcher success is untested. tests/baseline.tests.ps1 only feeds a droid.cmd whose script contains no exe path, so Resolve-LauncherExecutable never returns a path and a broken success branch in src/roots.ps1 stays green.",
+    "Get-Inventory skips reparse children and Test-ReparsePath marks a reparse root unseen in src/baseline.ps1. No scan fixture uses a junction or symlink. The collector junction test only refuses a reparse alerts directory.",
+    "An event earlier than versionWindowStart is not a hit (src/collector.ps1:297). The between-window fixture is 11:30, inside the 11:00–13:00 window, so removing the lower bound still passes.",
+    "Write-BaselineFile returns false when the baseline identity changes, and the scan then records status dropped and skips notes (src/scan.ps1:236). No test races the baseline file.",
+    "Image and font suffixes are excluded before entropy (src/classify.ps1:10), but the only exclusion fixture is WOFF magic on font.bin. A high-entropy .png is untested, and .node and .exe have no hit fixture.",
+    "A non-payload file of at least 256 bytes with entropy under 7.2 should stay quiet. noise.txt is 200 bytes, so it pins the length floor, not the 7.2 floor."
+  ]
+}

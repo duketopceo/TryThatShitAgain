@@ -1,0 +1,68 @@
+{
+  "reviewer": "security",
+  "findings": [
+    {
+      "title": "CWE-271 privilege struct targets the wrong LUID",
+      "severity": "P1",
+      "file": "src/collector.ps1",
+      "line": 94,
+      "why_it_matters": "An elevated collector that calls DisableSecurityPrivilege still returns with SeSecurityPrivilege enabled, including across the note open that the drop is supposed to precede. WatchTokenPrivileges uses a sequential long Luid, and on this 64-bit runtime that field is marshalled at offset 8 with Attributes at offset 16, while TOKEN_PRIVILEGES places the LUID at offset 4 and Attributes at offset 12. AdjustTokenPrivileges therefore updates a shifted LUID, the false return and ERROR_NOT_ALL_ASSIGNED are ignored, and audit-policy rights stay on for the rest of the elevated process. Pack the struct to 4 and do not open the note unless the disable reports success.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Mark WatchTokenPrivileges with [StructLayout(LayoutKind.Sequential, Pack = 4)] so Count, Luid, and Attributes occupy 16 bytes at offsets 0, 4, and 12. After AdjustTokenPrivileges, require a true return and Marshal.GetLastWin32Error() of 0; if the disable fails, close the token and return before Open-WatchNoteHandle.",
+      "confidence": 100,
+      "evidence": [
+        "src/collector.ps1:94 -- [StructLayout(LayoutKind.Sequential)] public struct WatchTokenPrivileges { public uint Count; public long Luid; public uint Attributes; }",
+        "src/collector.ps1:80 -- AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);",
+        "Marshal.OffsetOf on this 64-bit process: default layout Luid=8 Attributes=16; Pack=4 layout Luid=4 Attributes=12. StructureToPtr of LUID 0x1122334455667788 wrote four zero pad bytes before the LUID.",
+        "src/collector.ps1:314 -- DisableSecurityPrivilege runs immediately before Open-WatchNoteHandle"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "CWE-271 baseline parse skips privilege drop",
+      "severity": "P1",
+      "file": "src/collector.ps1",
+      "line": 277,
+      "why_it_matters": "A user who can write the baseline directory can make the elevated collector leave SeSecurityPrivilege enabled for its caller. Read-WatchBaselines runs ConvertFrom-Json on every baselines\\*.json before DisableSecurityPrivilege, and that work is not inside a finally, so invalid JSON throws straight out of Invoke-WatchCollector. A well-formed file with a bad versionWindowStart throws later at ConvertTo-UtcTime, still before the drop. The script entry point only sheds the privilege by exiting; an in-process host that catches the error, which is how the DropPrivilege hook is shaped, keeps audit-policy rights.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "After the audit-policy and SACL queries, enter a try/finally whose finally always calls DisableSecurityPrivilege (or the DropPrivilege hook) before any baseline read. Catch ConvertFrom-Json and ConvertTo-UtcTime failures per file, skip that baseline, and still perform the drop. The tests currently stub the drop with a scriptblock, so also assert the native disable still runs when a baseline file is not JSON.",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:277 -- $baselines = @(Read-WatchBaselines $StoreRoot)",
+        "src/collector.ps1:172 -- $rows += (Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json)",
+        "src/collector.ps1:294 -- $start = ConvertTo-UtcTime $baseline.versionWindowStart",
+        "src/collector.ps1:314 -- if ($null -ne $DropPrivilege) { & $DropPrivilege } else { Initialize-WatchCollectorNative; [WatchCollectorNative]::DisableSecurityPrivilege() }",
+        "src/collector.ps1:318 -- try { only wraps the note append, after the drop call"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "CWE-59 note reparse check is not atomic",
+      "severity": "P2",
+      "file": "src/collector.ps1",
+      "line": 241,
+      "why_it_matters": "A user who can rename a parent of the note file can redirect the elevated append into a directory the user could not create. Open-WatchNoteHandle opens each parent with FILE_FLAG_OPEN_REPARSE_POINT, records that it is not a reparse point, then closes the handle; the later CreateFileW walks the full path again. That flag does not pin intermediate junctions, and OPEN_ALWAYS can create alerts.jsonl in the junction target. A junction that stays in place for the whole call is still refused, which is the case the collector test covers.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Keep each accepted parent handle open and open the next component relative to that handle (NtCreateFile with the parent as RootDirectory, FILE_FLAG_OPEN_REPARSE_POINT, and FILE_FLAG_BACKUP_SEMANTICS), closing the parent only after the child handle is held. Do not call CreateFileW on the full note path after those handles are closed. Keep failing closed when any component is a reparse point.",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:241 -- [WatchCollectorNative]::Close($dir)",
+        "src/collector.ps1:244 -- $handle = [WatchCollectorNative]::OpenForAppend($full)",
+        "src/collector.ps1:52 -- const uint ReparseAndBackup = 0x02200000;",
+        "src/collector.ps1:56 -- return CreateFileW(path, FileAppendData, FileShareRead, IntPtr.Zero, OpenAlways, ReparseAndBackup, IntPtr.Zero);"
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "If scan.ps1 is started already elevated, hit and status lines still go through Add-WatchNote (src/note.ps1:17, FileMode.Append), which follows reparse points. The Administrator check at src/scan.ps1:243 runs after those writes and only skips launching toast.ps1. Nothing in the repo sets RunLevel Highest or RunAs; New-WatchScheduledTask uses RunLevel Limited.",
+    "Read-Watch4663 assigns [xml]$Xml, and this PowerShell expanded an internal DTD entity. The collector script entry passes no EventXml. External-entity file reads were not tested; this matters only if the elevated host feeds XML that did not come from the event log."
+  ],
+  "testing_gaps": []
+}

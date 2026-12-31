@@ -1,0 +1,11 @@
+{"phase": "start", "stage": "scope", "ts": "2026-12-30T23:50:16.925396+00:00"}
+{"facts": {"base": "0a695873e3b2f487d47c09def98b2ce24799043d", "changed_lines": 2171, "deleted_band": "none", "depth": "full", "exec_nontest_lines": 1351, "hard_block_full": true, "size_band": "large", "unclassified_lines": 13}, "phase": "end", "stage": "scope", "ts": "2026-12-30T23:50:48.979540+00:00"}
+{"phase": "start", "stage": "select", "ts": "2026-12-30T23:50:48.979540+00:00"}
+{"phase": "start", "stage": "peer", "ts": "2026-12-30T23:52:09.607586+00:00"}
+{"facts": {"peer": "not-started", "peer_reason": "jobs-root-acl"}, "phase": "end", "reviewers": 7, "stage": "select", "ts": "2026-12-30T23:52:42.987535+00:00"}
+{"phase": "start", "stage": "dispatch", "ts": "2026-12-30T23:52:42.987535+00:00"}
+{"facts": {"outcome": "in-process-fallback"}, "phase": "end", "stage": "peer", "ts": "2026-12-31T00:07:31.322257+00:00"}
+{"candidates": 28, "phase": "end", "stage": "dispatch", "ts": "2026-12-31T00:07:31.502381+00:00"}
+{"phase": "start", "stage": "merge", "ts": "2026-12-31T00:07:57.345447+00:00"}
+{"candidates": 14, "phase": "end", "stage": "merge", "ts": "2026-12-31T00:17:57.594575+00:00"}
+{"phase": "start", "stage": "validate", "ts": "2026-12-31T00:18:35.383354+00:00"}

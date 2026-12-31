@@ -1,0 +1,50 @@
+{
+  "reviewer": "correctness",
+  "findings": [
+    {
+      "title": "Unpacked asar entries abort the whole scan",
+      "severity": "P0",
+      "file": "src/asar.ps1",
+      "line": 26,
+      "why_it_matters": "A normal scan of OpenCode desktop, Antigravity, or Claude Desktop never finishes. Their app.asar headers list unpacked native files with a size and no offset, and StrictMode throws PropertyNotFoundException on the missing offset before any bytes are copied. Invoke-WatchScan does not catch that throw, so the lock is dropped, that root's baseline is not written, and every later catalog root (including Grok Build) is skipped on every run. Skip entries that have no offset; the real copies already sit on disk under app.asar.unpacked and are classified by the normal file walk.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "In Read-AsarEntries, before casting size/offset, read the property names and continue when 'offset' or 'size' is absent (unpacked and link entries). In Invoke-WatchScan, treat a throw from Read-AsarEntries like a null header: preserve the asar key and continue the root so one bad archive cannot abandon later roots.",
+      "confidence": 100,
+      "evidence": [
+        "src/asar.ps1:26 -- $offset = [int]$value.offset",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes has no try/catch; only a $null return preserves the key (src/scan.ps1:163-165), and the root loop is inside try/finally that only disposes the lock.",
+        "Reproduced: a header {\"native.node\":{\"size\":12,\"unpacked\":true}} makes Read-AsarEntries throw PropertyNotFoundException. Installed app.asar files have offset-less unpacked entries (OpenCode desktop 18, Antigravity 378, Claude Desktop 8, including .node/.exe/.dll)."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Global npm shims never resolve install roots",
+      "severity": "P1",
+      "file": "src/roots.ps1",
+      "line": 32,
+      "why_it_matters": "OpenCode CLI and Factory Droid never get a baseline on a normal npm global install. Resolve-NpmCmdTarget returns the first quoted string with %dp0% unexpanded, so opencode.cmd is marked resolved at the literal path %dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe, which does not exist, and every scan records that strict root as unseen. droid.cmd's first quote is %dp0%\\node.exe, so Resolve-LauncherExecutable fails Test-Path and Factory Droid stays unresolved even though droid.exe is installed; the JS launcher also contains no quoted .exe for that regex. Expand %dp0% to the .cmd directory and accept only a path that exists.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "In Resolve-NpmCmdTarget, replace %dp0% and %~dp0 with the .cmd directory and return the first quoted path that passes Test-Path, else $null. Do not mark Kind npm resolved unless that path exists. For npm-launcher, if the resolved script has no quoted exe, use a droid.exe (or <shim>.exe) found under that package's node_modules, which is where @factory/cli-win32-x64\\bin\\droid.exe lives; assumption: the platform binary basename matches the shim.",
+      "confidence": 75,
+      "evidence": [
+        "src/roots.ps1:32 -- $match = [regex]::Match($text, '\"([^\"]+)\"')",
+        "src/roots.ps1:144-148 -- ConvertTo-ProductRoot $unique[0] then Status = 'resolved' with no Test-Path on the target. src/scan.ps1:132-135 then maps a missing inventory to status unseen.",
+        "Installed shims: opencode.cmd's only quote is %dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe (Test-Path false; the same path under the npm directory exists). droid.cmd's first quote is %dp0%\\node.exe (Test-Path false) and the launcher script bin\\droid contains zero quoted .exe paths, while @factory\\cli\\node_modules\\@factory\\cli-win32-x64\\bin\\droid.exe exists."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "collector.ps1:342-344 runs Invoke-WatchCollector with only -StoreRoot. Nothing in the repo reads the Security log or builds Coverage, so the script entry cannot append a Cryptography-query note; that wiring is outside this copy, which README says is not the elevated entry point.",
+    "Add-WatchNote and WatchCollectorNative.OpenForAppend both share the note file as read-only, and the scan lock does not cover the collector. An overlapping append throws out of the scan after that root's baseline was written, or the collector opens nothing and drops the batch.",
+    "ConvertTo-BaselineKey strips the first app-* segment even when it is a file name, so app-update.yml is stored under an empty or parent key, and two new app-*.dll files in one scan share a key with only the first classified as a hit."
+  ],
+  "testing_gaps": [
+    "Get-Inventory has no test where EnumerateFileSystemEntries throws on a child directory; that path marks the whole strict root unseen and does not refresh its baseline.",
+    "Invoke-WatchCollector's lower bound is versionWindowStart from the previous scan, but every fixture places the event inside the same hour as the version change, so a query from a long gap since that scan is untested."
+  ]
+}

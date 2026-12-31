@@ -1,0 +1,114 @@
+{
+  "reviewer": "reliability",
+  "findings": [
+    {
+      "title": "Baseline commit drops the hit if note write fails",
+      "severity": "P1",
+      "file": "src/scan.ps1",
+      "line": 240,
+      "why_it_matters": "If the hit note cannot be appended after the baseline is replaced, that payload is never noted. The next scan sees a baselined path with the same hash, and classification emits a hit only for an absent path or a new loader literal, so running the scan again does not repair the miss. The same uncaught exception also skips every later root, the toast pass, and the completion status line. Flush the pending notes before Move-Item publishes the new baseline, and if a note write throws, delete the temp baseline and leave the previous file in place so the next scan retries.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "In Write-BaselineFile, stop before Move-Item and let Invoke-WatchScan append $pending first; call Move-Item only after every Add-WatchNote flush returns. On a note failure, Remove-Item the temp baseline and continue to the next root with the previous baseline untouched. Wrap each root's body so one failure cannot skip later roots or the status line. Assumption: a duplicate note if the process dies after the append and before the move is preferable to a silent miss.",
+      "confidence": 100,
+      "evidence": [
+        "src/scan.ps1:236 -- if (-not (Write-BaselineFile -Path $baselinePath -Document $doc -ExpectedIdentity $identity)) {",
+        "src/scan.ps1:240 -- foreach ($note in $pending) { Add-WatchNote -StoreRoot $store -Record $note }",
+        "src/baseline.ps1:154 -- Move-Item -LiteralPath $tmp -Destination $Path -Force",
+        "src/note.ps1:17 -- $stream = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)",
+        "src/collector.ps1:49 -- const uint FileShareRead = 1;",
+        "src/classify.ps1:71 -- $absent = $null -eq $Prior",
+        "src/classify.ps1:75 -- if ($absent -and ($extensionHit -or $entropyHit)) { $hit = $true }",
+        "src/classify.ps1:77 -- elseif ($known -and $null -ne $priorHash -and $priorHash -ne (Get-ContentHash $Bytes) -and $newLiterals.Count -eq 0) { $log = $true }"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Malformed asar throws and wedges later scans",
+      "severity": "P1",
+      "file": "src/asar.ps1",
+      "line": 28,
+      "why_it_matters": "A strict root whose app.asar has bad JSON or an entry size or offset past the buffer throws out of the scan. Archives that are too short already return null and stay unseen, but ConvertFrom-Json and Array.Copy are outside that path, and the scan does not catch the throw. The same file is still there on the next 15-minute run, so later roots are not baselined and no status line is written until the archive is removed. Catch those parse and copy failures and return null, which the scanner already keeps as unseen.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Wrap ConvertFrom-Json and the walk in Read-AsarEntries in try/catch and return $null on failure, including ArgumentException from Array.Copy and a size or offset that does not fit the buffer. Leave the caller's null check at src/scan.ps1:163, which already preserves the previous record.",
+      "confidence": 100,
+      "evidence": [
+        "src/asar.ps1:28 -- [Array]::Copy($Bytes, $dataAt + $offset, $slice, 0, $size)",
+        "src/asar.ps1:14 -- $header = $json | ConvertFrom-Json",
+        "src/asar.ps1:8 -- if ($headerAt + $headerLength -gt $Bytes.Length) { return $null }",
+        "src/scan.ps1:162 -- $entries = Read-AsarEntries $read.Bytes",
+        "src/scan.ps1:163 -- if ($null -eq $entries) {"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Toast errors retry forever and hold the scan lock",
+      "severity": "P1",
+      "file": "src/scan.ps1",
+      "line": 75,
+      "why_it_matters": "A toast helper that throws never appends 'toast not shown', so every later scan starts it again instead of recording the failure once. A helper that does not exit is a detection outage: Start-Process -Wait runs while the scan still holds scan.lock with FileShare.None, and the next run either is ignored by the task setting or returns Locked and writes nothing. Bound the wait, kill the helper on timeout, and on any failure append 'toast not shown' once before releasing the lock.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "In Start-DefaultWatchToast, start the helper without -Wait and call WaitForExit(10000); on timeout, kill the process and return a non-zero code. In Invoke-WatchHitToasts, catch a throwing launcher or shortcut setup, set the result to 'toast not shown', and still append that toast note. Move Invoke-WatchHitToasts to after the scan lock is disposed so a stuck helper cannot block the next baseline.",
+      "confidence": 75,
+      "evidence": [
+        "src/scan.ps1:75 -- $proc = Start-Process -FilePath $start.FileName -ArgumentList $start.Arguments -Wait -PassThru -WindowStyle Hidden",
+        "src/toast.ps1:122 -- $code = & $Launcher $note",
+        "src/toast.ps1:126 -- Add-WatchNote -StoreRoot $StoreRoot -Record @{",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts -StoreRoot $store -WatchRoots $watchPaths -ProgramsDirectory $programs -Launcher $launcher -Elevated:$elevated",
+        "src/scan.ps1:109 -- $lock = Open-ScanLock $store",
+        "src/scan.ps1:110 -- if ($null -eq $lock) { return @{ Locked = $true; Store = $store } }",
+        "src/store.ps1:28 -- return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)",
+        "src/schedule.ps1:11 -- $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "One bad note line fails every later scan",
+      "severity": "P2",
+      "file": "src/note.ps1",
+      "line": 34,
+      "why_it_matters": "One torn or non-JSON line in alerts.jsonl makes the toast pass throw before it records anything. The scan then never writes the toast result or the completion status line, and the bad line is still there on the next run, so toast and status stay wedged while baselines keep moving. Skip unreadable lines and continue so one torn append cannot fail every later scan.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "In Get-WatchNotes, wrap each ConvertFrom-Json in try/catch and continue past a line that does not parse. Leave readable hit and toast lines in the returned list so Invoke-WatchHitToasts can still record 'toast not shown' or 'shown' and the scan can append its status line.",
+      "confidence": 75,
+      "evidence": [
+        "src/note.ps1:34 -- $notes += ($line | ConvertFrom-Json)",
+        "src/toast.ps1:105 -- $notes = @(Get-WatchNotes $StoreRoot)",
+        "src/scan.ps1:254 -- Invoke-WatchHitToasts -StoreRoot $store -WatchRoots $watchPaths -ProgramsDirectory $programs -Launcher $launcher -Elevated:$elevated",
+        "src/scan.ps1:255 -- Add-WatchNote -StoreRoot $store -Record @{"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Failed collector append is ignored",
+      "severity": "P2",
+      "file": "src/collector.ps1",
+      "line": 317,
+      "why_it_matters": "A qualifying Cryptography query produces no note when the alert file is busy or the write does not finish, and the run still returns as if it finished. A sharing violation comes back as the same IntPtr.Zero as a refused reparse, and a short WriteFile is discarded with Out-Null, so the caller cannot tell a dropped hit from a deliberate no-write and has no signal to submit those events again. Keep the reparse refusal silent, and fail the run when the open is a lock or the append does not write the whole line.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Split Open-WatchNoteHandle's result so a reparse still returns without writing, and a CreateFileW failure other than a reparse throws. Check every Add-WatchCollectorLine result and throw if it returns false instead of piping it to Out-Null. Assumption: the external elevated host retries when this function throws, which a silent return cannot trigger.",
+      "confidence": 75,
+      "evidence": [
+        "src/collector.ps1:317 -- if ($handle -eq [IntPtr]::Zero) { return }",
+        "src/collector.ps1:245 -- if ($handle -eq [IntPtr]::new(-1) -or $handle -eq [IntPtr]::Zero) { return [IntPtr]::Zero }",
+        "src/collector.ps1:334 -- Add-WatchCollectorLine $handle @{ type = 'hit'; product = $candidate.product; path = $candidate.path; text = $candidate.text } | Out-Null",
+        "src/collector.ps1:67 -- public static bool Append(IntPtr handle, byte[] bytes) {",
+        "src/note.ps1:17 -- $stream = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)"
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "Read-BaselineFile (src/baseline.ps1:130) and Read-WatchBaselines (src/collector.ps1:172) do not catch ConvertFrom-Json. A baseline that cannot parse aborts that run and the next one at the same file. The normal writer uses a temp file and Move-Item, so this is an edited or half-replaced file, not a hit the scanner itself drops."
+  ],
+  "testing_gaps": []
+}

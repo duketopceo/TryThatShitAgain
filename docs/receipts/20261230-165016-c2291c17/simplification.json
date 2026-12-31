@@ -1,0 +1,66 @@
+{
+  "reviewer": "simplification",
+  "findings": [
+    {
+      "title": "Unused task registrar beside in-memory schedule",
+      "severity": "P2",
+      "file": "src/schedule.ps1",
+      "line": 18,
+      "why_it_matters": "Nothing in this repo registers the watch. The schedule the plan asks for is the in-memory task tests already build: interactive logon, 15 minutes, limited integrity. Register-WatchScheduledTask calls Register-ScheduledTask -Force and has no caller, so it is an install side effect scans, notes, and tests never reach. Delete that function and keep New-WatchScheduledTask.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Delete Register-WatchScheduledTask (src/schedule.ps1 lines 15-19), including its Register-ScheduledTask -Force call. Leave New-WatchScheduledTask; tests/toast.tests.ps1:93 already builds the task in memory and does not register it.",
+      "confidence": 75,
+      "evidence": [
+        "src/schedule.ps1:18 -- Register-ScheduledTask -TaskName 'Coding App Watch' -InputObject $task -User $User -Force | Out-Null",
+        "src/schedule.ps1:15 -- function Register-WatchScheduledTask {",
+        "tests/toast.tests.ps1:93 -- $task = New-WatchScheduledTask -User 'cyberpowa\\kimba' -ScannerPath 'C:\\coding-app-watch\\src\\scan.ps1'",
+        "Repo text search: Register-WatchScheduledTask appears only at its definition; the only other New-WatchScheduledTask caller is the in-memory test."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Path override channel has no caller",
+      "severity": "P2",
+      "file": "src/roots.ps1",
+      "line": 81,
+      "why_it_matters": "Every scan already resolves roots from a catalog whose entries carry the install path. PathOverrides is a second channel that can replace path, file-ness, and version hint, and no caller passes it, so the branch never runs. Readers still have to preserve that shape. Remove the parameter and the branch; catalog resolution is unchanged.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Delete the PathOverrides parameter from Resolve-WatchCatalog (src/roots.ps1:66) and Invoke-WatchScan (src/scan.ps1:89), stop forwarding it at src/scan.ps1:95, and delete the override branch at src/roots.ps1:81-89. Callers already pass a catalog.",
+      "confidence": 75,
+      "evidence": [
+        "src/roots.ps1:81 -- if ($PathOverrides -and $PathOverrides.ContainsKey($entry.Id)) {",
+        "src/scan.ps1:95 -- $roots = Resolve-WatchCatalog -Catalog $Catalog -Appx $Appx -NpmRoot $NpmRoot -PathOverrides $PathOverrides",
+        "Repo text search: PathOverrides is only declared and forwarded; no test or caller supplies a hashtable."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Unresolved shim list is never read",
+      "severity": "P3",
+      "file": "src/roots.ps1",
+      "line": 79,
+      "why_it_matters": "A missing npm shim is already skipped, and the root stays unresolved only when no target remains. UnresolvedShims records those skips and nothing in the scan, the note writer, or the tests reads the list, so it cannot change a hit, a baseline, or a status line. It looks like partial shim failure is reported when it is not. Drop the field and the appends.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Remove UnresolvedShims = @() at src/roots.ps1:79 and the three `$item.UnresolvedShims += $shim` expressions at lines 139, 156, and 158. Keep each continue so a missing shim is still skipped; status still follows whether any target resolved.",
+      "confidence": 100,
+      "evidence": [
+        "src/roots.ps1:79 -- UnresolvedShims = @()",
+        "src/roots.ps1:139 -- if (-not $target) { $item.UnresolvedShims += $shim; continue }",
+        "src/roots.ps1:156 -- if (-not $script) { $item.UnresolvedShims += $shim; continue }",
+        "src/roots.ps1:158 -- if (-not $exe) { $item.UnresolvedShims += $shim; continue }",
+        "Repo text search: UnresolvedShims is only initialized and appended; no reader in src or tests."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "callsite completeness: grep-only. No dynamic caller of Register-WatchScheduledTask, PathOverrides, or UnresolvedShims was found in this repo; an out-of-repo interactive caller would not show up in the tree."
+  ],
+  "testing_gaps": []
+}
