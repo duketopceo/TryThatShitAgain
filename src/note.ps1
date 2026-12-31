@@ -31,7 +31,13 @@ function Get-WatchNotes {
     $notes = @()
     foreach ($line in [IO.File]::ReadAllLines($path)) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        $notes += ($line | ConvertFrom-Json)
+        try {
+            $parsed = $line | ConvertFrom-Json
+        }
+        catch {
+            continue
+        }
+        if ($null -ne $parsed) { $notes += $parsed }
     }
     return $notes
 }

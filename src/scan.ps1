@@ -62,18 +62,36 @@ function Add-ClassifiedOutcome {
     return 0
 }
 
+function Get-WatchRecordField {
+    param($Record, [string]$Name)
+    if ($null -eq $Record) { return $null }
+    if (@($Record.PSObject.Properties.Name) -notcontains $Name) { return $null }
+    return $Record.$Name
+}
+
 function Start-DefaultWatchToast {
     param($Note)
     $literals = @()
-    if ($Note.PSObject.Properties.Name -contains 'literals' -and $null -ne $Note.literals) { $literals = @($Note.literals) }
-    $xml = New-WatchToastXml -Product ([string]$Note.product) -Path ([string]$Note.path) -Literals $literals
+    $literalValue = Get-WatchRecordField $Note 'literals'
+    if ($null -ne $literalValue) { $literals = @($literalValue) }
+    $productText = [string](Get-WatchRecordField $Note 'product')
+    $pathText = [string](Get-WatchRecordField $Note 'path')
+    $xml = New-WatchToastXml -Product $productText -Path $pathText -Literals $literals
     $file = Join-Path ([IO.Path]::GetTempPath()) ("caw-toast-" + [guid]::NewGuid().ToString('n') + '.xml')
     [IO.File]::WriteAllText($file, $xml)
+    $proc = $null
     try {
         $helper = Join-Path $PSScriptRoot 'toast.ps1'
         $start = Get-WatchToastProcessStart -XmlPath $file -HelperPath $helper
-        $proc = Start-Process -FilePath $start.FileName -ArgumentList $start.Arguments -Wait -PassThru -WindowStyle Hidden
+        $proc = Start-Process -FilePath $start.FileName -ArgumentList $start.Arguments -PassThru -WindowStyle Hidden
+        if (-not $proc.WaitForExit(10000)) {
+            try { $proc.Kill() } catch { }
+            return 1
+        }
         return $proc.ExitCode
+    }
+    catch {
+        return 1
     }
     finally {
         Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
@@ -108,13 +126,14 @@ function Invoke-WatchScan {
     }
     $lock = Open-ScanLock $store
     if ($null -eq $lock) { return @{ Locked = $true; Store = $store } }
+    $rows = @()
+    $unresolved = 0
+    $unseen = 0
+    $fileCount = 0
+    $hitCount = 0
     try {
-        $rows = @()
-        $unresolved = 0
-        $unseen = 0
-        $fileCount = 0
-        $hitCount = 0
         foreach ($root in $roots) {
+          try {
             if ($root.Class -eq 'quiet') {
                 $rows += @{ id = $root.Id; product = $root.Product; root = $root.RootName; status = $(if ($root.Status -eq 'resolved') { 'quiet' } else { 'unresolved' }) }
                 if ($root.Status -ne 'resolved') { $unresolved++ }
@@ -233,34 +252,54 @@ function Invoke-WatchScan {
                 rootIsFile = [bool]$root.IsFile
                 paths = $paths
             }
+            $noted = $true
+            try {
+                foreach ($note in $pending) { Add-WatchNote -StoreRoot $store -Record $note }
+            }
+            catch {
+                $noted = $false
+            }
+            if (-not $noted) {
+                $rows += @{ id = $root.Id; product = $root.Product; root = $root.RootName; status = 'dropped' }
+                continue
+            }
             if (-not (Write-BaselineFile -Path $baselinePath -Document $doc -ExpectedIdentity $identity)) {
                 $rows += @{ id = $root.Id; product = $root.Product; root = $root.RootName; status = 'dropped' }
                 continue
             }
-            foreach ($note in $pending) { Add-WatchNote -StoreRoot $store -Record $note }
             $rows += @{ id = $root.Id; product = $root.Product; root = $root.RootName; status = 'baselined'; files = @($inventory.Files).Count }
+          }
+          catch {
+            $rows += @{ id = $root.Id; product = $root.Product; root = $root.RootName; status = 'error' }
+          }
         }
-        $elevated = $false
-        if ($null -eq $ProcessElevated) {
-            $current = [Security.Principal.WindowsIdentity]::GetCurrent()
-            $elevated = ([Security.Principal.WindowsPrincipal]::new($current)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        }
-        else { $elevated = [bool]$ProcessElevated }
-        $programs = $ProgramsDirectory
-        if ([string]::IsNullOrWhiteSpace($programs)) { $programs = [Environment]::GetFolderPath('Programs') }
-        $launcher = $ToastLauncher
-        if ($null -eq $launcher) { $launcher = (Get-Item function:Start-DefaultWatchToast).ScriptBlock }
-        $watchPaths = @($roots | Where-Object { $_.Status -eq 'resolved' -and -not [string]::IsNullOrWhiteSpace([string]$_.Path) } | ForEach-Object { [string]$_.Path })
+    }
+    finally {
+        $lock.Dispose()
+    }
+    $elevated = $false
+    if ($null -eq $ProcessElevated) {
+        $current = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $elevated = ([Security.Principal.WindowsPrincipal]::new($current)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    else { $elevated = [bool]$ProcessElevated }
+    $programs = $ProgramsDirectory
+    if ([string]::IsNullOrWhiteSpace($programs)) { $programs = [Environment]::GetFolderPath('Programs') }
+    $launcher = $ToastLauncher
+    if ($null -eq $launcher) { $launcher = (Get-Item function:Start-DefaultWatchToast).ScriptBlock }
+    $watchPaths = @($roots | Where-Object { $_.Status -eq 'resolved' -and -not [string]::IsNullOrWhiteSpace([string]$_.Path) } | ForEach-Object { [string]$_.Path })
+    try {
         Invoke-WatchHitToasts -StoreRoot $store -WatchRoots $watchPaths -ProgramsDirectory $programs -Launcher $launcher -Elevated:$elevated
+    }
+    catch { }
+    try {
         Add-WatchNote -StoreRoot $store -Record @{
             type = 'status'
             time = (Get-Date).ToString('o')
             roots = $rows
             counts = @{ files = $fileCount; unresolved = $unresolved; unseen = $unseen; hits = $hitCount }
         }
-        return @{ Store = $store; Roots = $roots }
     }
-    finally {
-        $lock.Dispose()
-    }
+    catch { }
+    return @{ Store = $store; Roots = $roots }
 }

@@ -68,17 +68,19 @@ public static class WatchCollectorNative {
         uint written;
         return WriteFile(handle, bytes, (uint)bytes.Length, out written, IntPtr.Zero) && written == bytes.Length;
     }
-    public static void DisableSecurityPrivilege() {
+    public static bool DisableSecurityPrivilege() {
         IntPtr token;
-        if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) return;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) return false;
         long luid;
-        if (!LookupPrivilegeValue(null, "SeSecurityPrivilege", out luid)) { CloseHandle(token); return; }
+        if (!LookupPrivilegeValue(null, "SeSecurityPrivilege", out luid)) { CloseHandle(token); return false; }
         WatchTokenPrivileges state = new WatchTokenPrivileges();
         state.Count = 1;
         state.Luid = luid;
         state.Attributes = 0;
-        AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);
+        bool ok = AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);
+        int error = Marshal.GetLastWin32Error();
         CloseHandle(token);
+        return ok && error == 0;
     }
     public static int QueryRegistryAudit() {
         Guid guid = new Guid("0cce921e-69ae-11d9-bed3-505054503030");
@@ -91,7 +93,7 @@ public static class WatchCollectorNative {
         finally { AuditFree(buffer); }
     }
 }
-[StructLayout(LayoutKind.Sequential)]
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct WatchTokenPrivileges {
     public uint Count;
     public long Luid;
@@ -169,7 +171,13 @@ function Read-WatchBaselines {
     $rows = @()
     if (-not (Test-Path -LiteralPath $dir)) { return @() }
     foreach ($file in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File)) {
-        $rows += (Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json)
+        try {
+            $row = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+        }
+        catch {
+            continue
+        }
+        if ($null -ne $row) { $rows += $row }
     }
     return @($rows)
 }
@@ -229,20 +237,27 @@ function Open-WatchNoteHandle {
     Initialize-WatchCollectorNative
     $full = [IO.Path]::GetFullPath($Path)
     $parent = Split-Path -Parent $full
-    if ([string]::IsNullOrWhiteSpace($parent) -or -not (Test-Path -LiteralPath $parent)) { return [IntPtr]::Zero }
+    if ([string]::IsNullOrWhiteSpace($parent)) { throw [IO.IOException]::new('the note path has no parent folder') }
+    if (-not (Test-Path -LiteralPath $parent)) { throw [IO.IOException]::new("the note folder is missing: $parent") }
     $cursor = $parent.Substring(0, 3)
     $rest = $parent.Substring(3) -split '\\'
     foreach ($part in @($rest)) {
         if ([string]::IsNullOrWhiteSpace($part)) { continue }
         $cursor = Join-Path $cursor $part
         $dir = [WatchCollectorNative]::OpenExistingPath($cursor)
-        if ($dir -eq [IntPtr]::new(-1) -or $dir -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+        if ($dir -eq [IntPtr]::new(-1) -or $dir -eq [IntPtr]::Zero) {
+            $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw [IO.IOException]::new("cannot open the note folder $cursor (win32 $code)")
+        }
         $reparse = [WatchCollectorNative]::IsReparse($dir)
         [WatchCollectorNative]::Close($dir)
         if ($reparse) { return [IntPtr]::Zero }
     }
     $handle = [WatchCollectorNative]::OpenForAppend($full)
-    if ($handle -eq [IntPtr]::new(-1) -or $handle -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+    if ($handle -eq [IntPtr]::new(-1) -or $handle -eq [IntPtr]::Zero) {
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw [IO.IOException]::new("cannot open the note file $full for append (win32 $code)")
+    }
     if ([WatchCollectorNative]::IsReparse($handle)) {
         [WatchCollectorNative]::Close($handle)
         return [IntPtr]::Zero
@@ -260,6 +275,11 @@ function Add-WatchCollectorLine {
     return [WatchCollectorNative]::Append($Handle, $bytes)
 }
 
+function Write-WatchCollectorRecord {
+    param([IntPtr]$Handle, $Record)
+    if (-not (Add-WatchCollectorLine $Handle $Record)) { throw [IO.IOException]::new('the collector note could not be appended') }
+}
+
 function Invoke-WatchCollector {
     param(
         [string]$StoreRoot,
@@ -274,64 +294,73 @@ function Invoke-WatchCollector {
     )
     if ([string]::IsNullOrWhiteSpace($NotePath)) { $NotePath = Join-Path $StoreRoot 'alerts\alerts.jsonl' }
     $ready = (Test-WatchPolicyReady $Policy) -and (Test-WatchAceReady $AcePresent)
+    if ($null -ne $DropPrivilege) { & $DropPrivilege }
+    else {
+        Initialize-WatchCollectorNative
+        if (-not [WatchCollectorNative]::DisableSecurityPrivilege()) { return }
+    }
     $baselines = @(Read-WatchBaselines $StoreRoot)
     $candidates = @()
     $gap = $false
     foreach ($xml in @($EventXml)) {
-        if ([string]::IsNullOrWhiteSpace($xml)) { continue }
-        $event = Read-Watch4663 $xml
-        if ($event.Id -ne 4663) { continue }
-        if ($event.ObjectType -ne 'Key') { continue }
-        if (-not (Test-CryptographyObjectName $event.ObjectName)) { continue }
-        if (-not (Test-QueryValueMask $event.AccessMask)) { continue }
-        $identity = ConvertTo-ImageIdentity $event.ProcessName
-        if ($identity -match "[\r\n]") { continue }
-        $baseline = Find-WatchBaseline $baselines $identity
-        if ($null -eq $baseline) { continue }
-        $names = @($baseline.PSObject.Properties.Name)
-        if ($names -notcontains 'versionChangedAt' -or [string]::IsNullOrWhiteSpace([string]$baseline.versionChangedAt)) { continue }
-        if ($names -notcontains 'versionWindowStart' -or [string]::IsNullOrWhiteSpace([string]$baseline.versionWindowStart)) { continue }
-        $start = ConvertTo-UtcTime $baseline.versionWindowStart
-        $opened = ConvertTo-UtcTime $baseline.versionChangedAt
-        $end = $opened.AddMinutes(60)
-        if ($event.Time -lt $start -or $event.Time -gt $end) { continue }
-        $cover = $null
-        if ($null -ne $Coverage -and $Coverage.ContainsKey($identity)) { $cover = $Coverage[$identity] }
-        if ($null -eq $cover -or [int]$cover.Days -lt 7 -or [bool]$cover.PriorQuery) { continue }
-        $down = $false
-        if ($cover.ContainsKey('DownFrom') -and $null -ne $cover.DownFrom) {
-            $downFrom = ConvertTo-UtcTime $cover.DownFrom
-            $downTo = ConvertTo-UtcTime $cover.DownTo
-            if ($event.Time -ge $downFrom -and $event.Time -le $downTo) { $down = $true }
+        try {
+            if ([string]::IsNullOrWhiteSpace($xml)) { continue }
+            $event = Read-Watch4663 $xml
+            if ($event.Id -ne 4663) { continue }
+            if ($event.ObjectType -ne 'Key') { continue }
+            if (-not (Test-CryptographyObjectName $event.ObjectName)) { continue }
+            if (-not (Test-QueryValueMask $event.AccessMask)) { continue }
+            $identity = ConvertTo-ImageIdentity $event.ProcessName
+            if ($identity -match "[\r\n]") { continue }
+            $baseline = Find-WatchBaseline $baselines $identity
+            if ($null -eq $baseline) { continue }
+            $names = @($baseline.PSObject.Properties.Name)
+            if ($names -notcontains 'versionChangedAt' -or [string]::IsNullOrWhiteSpace([string]$baseline.versionChangedAt)) { continue }
+            if ($names -notcontains 'versionWindowStart' -or [string]::IsNullOrWhiteSpace([string]$baseline.versionWindowStart)) { continue }
+            $start = ConvertTo-UtcTime $baseline.versionWindowStart
+            $opened = ConvertTo-UtcTime $baseline.versionChangedAt
+            $end = $opened.AddMinutes(60)
+            if ($event.Time -lt $start -or $event.Time -gt $end) { continue }
+            $cover = $null
+            if ($null -ne $Coverage -and $Coverage.ContainsKey($identity)) { $cover = $Coverage[$identity] }
+            if ($null -eq $cover -or [int]$cover.Days -lt 7 -or [bool]$cover.PriorQuery) { continue }
+            $down = $false
+            if ($cover.ContainsKey('DownFrom') -and $null -ne $cover.DownFrom) {
+                $downFrom = ConvertTo-UtcTime $cover.DownFrom
+                $downTo = ConvertTo-UtcTime $cover.DownTo
+                if ($event.Time -ge $downFrom -and $event.Time -le $downTo) { $down = $true }
+            }
+            if ($down -or [bool]$cover.Gap) { $gap = $true; continue }
+            $candidates += @{
+                product = [string]$baseline.product
+                path = $identity
+                text = 'Cryptography value query. The coverage does not prove the program launched.'
+            }
         }
-        if ($down -or [bool]$cover.Gap) { $gap = $true; continue }
-        $candidates += @{
-            product = [string]$baseline.product
-            path = $identity
-            text = 'Cryptography value query. The coverage does not prove the program launched.'
+        catch {
+            continue
         }
     }
-    if ($null -ne $DropPrivilege) { & $DropPrivilege } else { Initialize-WatchCollectorNative; [WatchCollectorNative]::DisableSecurityPrivilege() }
     if ($null -ne $BeforeNoteOpen) { & $BeforeNoteOpen }
     $handle = Open-WatchNoteHandle $NotePath
     if ($handle -eq [IntPtr]::Zero) { return }
     try {
         if (-not $ready) {
-            Add-WatchCollectorLine $handle @{ type = 'status'; text = 'signal is off' } | Out-Null
+            Write-WatchCollectorRecord $handle @{ type = 'status'; text = 'signal is off' }
             return
         }
         if ($gap -and $candidates.Count -eq 0) {
-            Add-WatchCollectorLine $handle @{ type = 'status'; text = 'signal is off' } | Out-Null
+            Write-WatchCollectorRecord $handle @{ type = 'status'; text = 'signal is off' }
             return
         }
         if ($candidates.Count -gt $FloodThreshold) {
             $first = $candidates[0]
-            Add-WatchCollectorLine $handle @{ type = 'hit'; product = $first.product; path = $first.path; text = $first.text } | Out-Null
-            Add-WatchCollectorLine $handle @{ type = 'status'; text = 'volume stopped' } | Out-Null
+            Write-WatchCollectorRecord $handle @{ type = 'hit'; product = $first.product; path = $first.path; text = $first.text }
+            Write-WatchCollectorRecord $handle @{ type = 'status'; text = 'volume stopped' }
             return
         }
         foreach ($candidate in @($candidates)) {
-            Add-WatchCollectorLine $handle @{ type = 'hit'; product = $candidate.product; path = $candidate.path; text = $candidate.text } | Out-Null
+            Write-WatchCollectorRecord $handle @{ type = 'hit'; product = $candidate.product; path = $candidate.path; text = $candidate.text }
         }
     }
     finally {

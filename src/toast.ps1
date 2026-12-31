@@ -94,6 +94,15 @@ function New-WatchToastShortcut {
     return $true
 }
 
+function Get-WatchNoteField {
+    param($Note, [string]$Name)
+    if ($null -eq $Note) { return '' }
+    if (@($Note.PSObject.Properties.Name) -notcontains $Name) { return '' }
+    $value = $Note.$Name
+    if ($null -eq $value) { return '' }
+    return [string]$value
+}
+
 function Invoke-WatchHitToasts {
     param(
         [string]$StoreRoot,
@@ -105,31 +114,41 @@ function Invoke-WatchHitToasts {
     $notes = @(Get-WatchNotes $StoreRoot)
     $done = @{}
     foreach ($note in $notes) {
-        if ([string]$note.type -ne 'toast') { continue }
-        $done[([string]$note.hitTime + '|' + [string]$note.path)] = $true
+        if ((Get-WatchNoteField $note 'type') -ne 'toast') { continue }
+        $done[((Get-WatchNoteField $note 'hitTime') + '|' + (Get-WatchNoteField $note 'path'))] = $true
     }
     $shortcutReady = $false
     foreach ($note in $notes) {
-        if ([string]$note.type -ne 'hit') { continue }
-        $key = [string]$note.time + '|' + [string]$note.path
+        if ((Get-WatchNoteField $note 'type') -ne 'hit') { continue }
+        $hitTime = Get-WatchNoteField $note 'time'
+        $hitPath = Get-WatchNoteField $note 'path'
+        $key = $hitTime + '|' + $hitPath
         if ($done.ContainsKey($key)) { continue }
         $shown = $false
         if (-not $Elevated) {
-            if (-not $shortcutReady) {
-                $shortcutReady = New-WatchToastShortcut -ProgramsDirectory $ProgramsDirectory -WatchRoots $WatchRoots
+            try {
+                if (-not $shortcutReady) {
+                    $shortcutReady = New-WatchToastShortcut -ProgramsDirectory $ProgramsDirectory -WatchRoots $WatchRoots
+                }
+                if ($shortcutReady) {
+                    $code = & $Launcher $note
+                    if ([int]$code -eq 0) { $shown = $true }
+                }
             }
-            if ($shortcutReady) {
-                $code = & $Launcher $note
-                if ([int]$code -eq 0) { $shown = $true }
+            catch {
+                $shown = $false
             }
         }
-        Add-WatchNote -StoreRoot $StoreRoot -Record @{
-            type = 'toast'
-            time = (Get-Date).ToString('o')
-            hitTime = [string]$note.time
-            path = [string]$note.path
-            result = $(if ($shown) { 'shown' } else { 'toast not shown' })
+        try {
+            Add-WatchNote -StoreRoot $StoreRoot -Record @{
+                type = 'toast'
+                time = (Get-Date).ToString('o')
+                hitTime = $hitTime
+                path = $hitPath
+                result = $(if ($shown) { 'shown' } else { 'toast not shown' })
+            }
         }
+        catch { }
         $done[$key] = $true
     }
 }

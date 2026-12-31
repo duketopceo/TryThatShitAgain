@@ -29,20 +29,52 @@ function Resolve-NpmCmdTarget {
     param([string]$CmdPath)
     if (-not (Test-Path -LiteralPath $CmdPath)) { return $null }
     $text = Get-Content -LiteralPath $CmdPath -Raw
-    $match = [regex]::Match($text, '"([^"]+)"')
-    if (-not $match.Success) { return $null }
-    return $match.Groups[1].Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    $dir = Split-Path -Parent ([IO.Path]::GetFullPath($CmdPath))
+    foreach ($match in [regex]::Matches($text, '"([^"]+)"')) {
+        $raw = $match.Groups[1].Value
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        $expanded = [regex]::Replace($raw, '(?i)%~?dp0%', { param($m) $dir })
+        if ($expanded -match '%') { continue }
+        if (-not [IO.Path]::IsPathRooted($expanded)) { continue }
+        $leaf = [IO.Path]::GetFileName($expanded)
+        if ($leaf -ieq 'node.exe' -or $leaf -ieq 'node' -or $leaf -ieq 'cmd.exe') { continue }
+        if (Test-Path -LiteralPath $expanded) { return $expanded }
+    }
+    return $null
 }
 
 function Resolve-LauncherExecutable {
     param([string]$ScriptPath)
     if (-not (Test-Path -LiteralPath $ScriptPath)) { return $null }
+    if ([IO.Path]::GetExtension($ScriptPath) -ieq '.exe') { return $ScriptPath }
     $text = Get-Content -LiteralPath $ScriptPath -Raw
     $match = [regex]::Match($text, '"([^"]+\.exe)"', 'IgnoreCase')
     if (-not $match.Success) { return $null }
     $exe = $match.Groups[1].Value
     if (-not (Test-Path -LiteralPath $exe)) { return $null }
     return $exe
+}
+
+function Find-WatchPlatformExecutable {
+    param([string]$ScriptPath, [string]$ShimName)
+    if ([string]::IsNullOrWhiteSpace($ShimName)) { return $null }
+    if (-not (Test-Path -LiteralPath $ScriptPath)) { return $null }
+    $cursor = Split-Path -Parent ([IO.Path]::GetFullPath($ScriptPath))
+    $modules = $null
+    while (-not [string]::IsNullOrWhiteSpace($cursor)) {
+        if ([IO.Path]::GetFileName($cursor) -ieq 'node_modules') { $modules = $cursor; break }
+        $next = Split-Path -Parent $cursor
+        if ($next -eq $cursor) { break }
+        $cursor = $next
+    }
+    if ($null -eq $modules) { return $null }
+    $dirs = @(Get-ChildItem -LiteralPath $modules -Directory -Depth 2 -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*-win32-x64' })
+    foreach ($dir in $dirs) {
+        $candidate = Join-Path $dir.FullName ("bin\$ShimName.exe")
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
 }
 
 function ConvertTo-ProductRoot {
@@ -155,6 +187,7 @@ function Resolve-WatchCatalog {
                     $script = Resolve-NpmCmdTarget $cmd
                     if (-not $script) { $item.UnresolvedShims += $shim; continue }
                     $exe = Resolve-LauncherExecutable $script
+                    if (-not $exe) { $exe = Find-WatchPlatformExecutable -ScriptPath $script -ShimName $shim }
                     if (-not $exe) { $item.UnresolvedShims += $shim; continue }
                     $chosen = ConvertTo-ProductRoot $exe
                     $item.Path = $chosen.Path
