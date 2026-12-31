@@ -29,11 +29,12 @@ function Copy-BaselineRecord {
 }
 
 function New-ClassifiedRecord {
-    param($Class, [byte[]]$Bytes, [double]$Entropy, [string]$Sha256)
+    param($Class, [byte[]]$Bytes, [double]$Entropy, [string]$Sha256, [int64]$Length)
+    if ($null -eq $Length -or $Length -le 0) { $Length = [int64]$Bytes.LongLength }
     return @{
         state = 'baselined'
         sha256 = $Sha256
-        length = [int64]$Bytes.LongLength
+        length = $Length
         entropy = $Entropy
         literals = @($Class.Literals)
         stringScan = $Class.StringScan
@@ -187,9 +188,10 @@ function Invoke-WatchScan {
                         $entryKey = $key + '\' + ($entry.Name -replace '/', '\')
                         [void]$seen.Add($entryKey)
                         $entryEntropy = Get-ShannonEntropy $entry.Bytes
+                        $entryHash = Get-ContentHash $entry.Bytes
                         $prior = $(if ($paths.Contains($entryKey)) { $paths[$entryKey] } else { $null })
-                        $class = Invoke-WatchClassify -Name $entry.Name -Bytes $entry.Bytes -Entropy $entryEntropy -Length ([int64]$entry.Bytes.LongLength) -Prior $prior -FirstRootScan:$firstRootScan -AsarEntry:$true
-                        $paths[$entryKey] = New-ClassifiedRecord $class $entry.Bytes $entryEntropy (Get-ContentHash $entry.Bytes)
+                        $class = Invoke-WatchClassify -Name $entry.Name -Bytes $entry.Bytes -Entropy $entryEntropy -Length ([int64]$entry.Bytes.LongLength) -Prior $prior -FirstRootScan:$firstRootScan -AsarEntry:$true -Sha256 $entryHash
+                        $paths[$entryKey] = New-ClassifiedRecord $class $entry.Bytes $entryEntropy $entryHash
                         $hitCount += Add-ClassifiedOutcome $pending $class $root.Product $entryKey ([int64]$entry.Bytes.LongLength) $entryEntropy
                         $fileCount++
                     }
@@ -197,8 +199,8 @@ function Invoke-WatchScan {
                 }
                 [void]$seen.Add($key)
                 $prior = $(if ($paths.Contains($key)) { $paths[$key] } else { $null })
-                $class = Invoke-WatchClassify -Name $key -Bytes $read.Bytes -Entropy $read.Entropy -Length $read.Length -Prior $prior -FirstRootScan:$firstRootScan -AsarEntry:$false
-                $paths[$key] = New-ClassifiedRecord $class $read.Bytes $read.Entropy $read.Sha256
+                $class = Invoke-WatchClassify -Name $key -Bytes $read.Bytes -Entropy $read.Entropy -Length $read.Length -Prior $prior -FirstRootScan:$firstRootScan -AsarEntry:$false -Sha256 $read.Sha256
+                $paths[$key] = New-ClassifiedRecord $class $read.Bytes $read.Entropy $read.Sha256 $read.Length
                 $hitCount += Add-ClassifiedOutcome $pending $class $root.Product $key $read.Length $read.Entropy
                 $fileCount++
             }

@@ -7,63 +7,192 @@ function ConvertTo-BaselineKey {
     $parts = @($rel -split '\\')
     $kept = New-Object System.Collections.Generic.List[string]
     $removed = $false
-    foreach ($part in $parts) {
-        if (-not $removed -and $part -like 'app-*') { $removed = $true; continue }
+    $last = $parts.Count - 1
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $part = $parts[$i]
+        if (-not $removed -and $i -lt $last -and $part -like 'app-*') { $removed = $true; continue }
         $kept.Add($part)
     }
     return ($kept -join '\')
 }
 
+function Initialize-WatchScanNative {
+    if ('WatchScanNative' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Security.Cryptography;
+public sealed class WatchDigest {
+    public long Length;
+    public string Sha256;
+    public double Entropy;
+    public byte[] Bytes;
+    public bool Truncated;
+}
+public static class WatchScanNative {
+    public static double Entropy(byte[] bytes) {
+        if (bytes == null || bytes.Length == 0) return 0.0;
+        int[] counts = new int[256];
+        for (int i = 0; i < bytes.Length; i++) counts[bytes[i]]++;
+        double n = bytes.Length;
+        double e = 0.0;
+        for (int i = 0; i < 256; i++) {
+            if (counts[i] == 0) continue;
+            double p = counts[i] / n;
+            e -= p * Math.Log(p, 2.0);
+        }
+        return e;
+    }
+    public static string Sha256Hex(byte[] bytes) {
+        if (bytes == null) bytes = new byte[0];
+        using (var h = SHA256.Create()) {
+            return BitConverter.ToString(h.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+        }
+    }
+    public static bool IsText(byte[] bytes) {
+        if (bytes == null) return false;
+        for (int i = 0; i < bytes.Length; i++) {
+            byte b = bytes[i];
+            if (b == 0) return false;
+            if (b == 9 || b == 10 || b == 13) continue;
+            if (b < 0x20 || b > 0x7E) return false;
+        }
+        return true;
+    }
+    public static bool ExcludedExtension(string name) {
+        string ext = Path.GetExtension(name);
+        if (string.IsNullOrEmpty(ext)) return false;
+        switch (ext.ToLowerInvariant()) {
+            case ".png": case ".jpg": case ".jpeg": case ".gif": case ".bmp":
+            case ".ico": case ".webp": case ".ttf": case ".otf": case ".woff":
+            case ".woff2": case ".pak":
+                return true;
+        }
+        return false;
+    }
+    public static bool ExcludedMagic(byte[] b) {
+        if (b == null || b.Length < 4) return false;
+        uint v = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | (uint)b[3];
+        switch (v) {
+            case 0x89504e47: case 0xffd8ffe0: case 0xffd8ffe1: case 0xffd8ffdb:
+            case 0x47494638: case 0x774f4646: case 0x774f4632: case 0x00010000:
+            case 0x4f54544f:
+                return true;
+        }
+        return false;
+    }
+    static double EntropyFromCounts(int[] counts, long total) {
+        if (total <= 0) return 0.0;
+        double n = total;
+        double e = 0.0;
+        for (int i = 0; i < 256; i++) {
+            if (counts[i] == 0) continue;
+            double p = counts[i] / n;
+            e -= p * Math.Log(p, 2.0);
+        }
+        return e;
+    }
+    static string Hex(byte[] hash) {
+        return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+    }
+    public static WatchDigest Digest(string path, long cap, bool keepAll) {
+        try {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan)) {
+                long length = fs.Length;
+                bool keep = keepAll || length <= cap;
+                if (keep && length <= int.MaxValue) {
+                    byte[] data = new byte[length];
+                    int read = 0;
+                    while (read < data.Length) {
+                        int n = fs.Read(data, read, data.Length - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    if (read != data.Length) return null;
+                    long afterKeep = 0;
+                    try { afterKeep = new FileInfo(path).Length; } catch { return null; }
+                    if (afterKeep != length) return null;
+                    WatchDigest full = new WatchDigest();
+                    full.Length = length;
+                    full.Sha256 = Sha256Hex(data);
+                    full.Entropy = Entropy(data);
+                    full.Bytes = data;
+                    full.Truncated = false;
+                    return full;
+                }
+                int bufSize = (int)Math.Min(1 << 20, Math.Max(1, length));
+                byte[] buffer = new byte[bufSize];
+                int[] counts = new int[256];
+                byte[] head = new byte[4];
+                int headCount = 0;
+                long total = 0;
+                string hex;
+                using (var sha = SHA256.Create()) {
+                    int n;
+                    while ((n = fs.Read(buffer, 0, buffer.Length)) > 0) {
+                        for (int i = 0; i < n; i++) counts[buffer[i]]++;
+                        if (headCount < 4) {
+                            for (int i = 0; i < n && headCount < 4; i++) head[headCount++] = buffer[i];
+                        }
+                        sha.TransformBlock(buffer, 0, n, null, 0);
+                        total += n;
+                    }
+                    sha.TransformFinalBlock(buffer, 0, 0);
+                    hex = Hex(sha.Hash);
+                }
+                if (total != length) return null;
+                long after = 0;
+                try { after = new FileInfo(path).Length; } catch { return null; }
+                if (after != length) return null;
+                WatchDigest d = new WatchDigest();
+                d.Length = length;
+                d.Sha256 = hex;
+                d.Entropy = EntropyFromCounts(counts, total);
+                byte[] h = new byte[headCount];
+                Array.Copy(head, h, headCount);
+                d.Bytes = h;
+                d.Truncated = true;
+                return d;
+            }
+        }
+        catch {
+            return null;
+        }
+    }
+}
+'@
+}
+
 function Get-ShannonEntropy {
     param([byte[]]$Bytes)
-    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return 0.0 }
-    $counts = New-Object 'int[]' 256
-    foreach ($b in $Bytes) { $counts[$b]++ }
-    $entropy = 0.0
-    $n = [double]$Bytes.Length
-    foreach ($count in $counts) {
-        if ($count -le 0) { continue }
-        $p = $count / $n
-        $entropy -= $p * [Math]::Log($p, 2)
-    }
-    return $entropy
+    Initialize-WatchScanNative
+    return [WatchScanNative]::Entropy($Bytes)
+}
+
+function Get-SharedFileDigest {
+    param([string]$Path, [int64]$CapBytes = 67108864)
+    Initialize-WatchScanNative
+    $ext = [IO.Path]::GetExtension($Path).ToLowerInvariant()
+    $keepAll = $ext -in @('.asar', '.js', '.mjs', '.cjs', '.json', '.html')
+    return [WatchScanNative]::Digest($Path, $CapBytes, $keepAll)
 }
 
 function Read-SharedBytes {
-    param([string]$Path)
-    $stream = $null
+    param([string]$Path, [int64]$CapBytes = 67108864)
     try {
-        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-        $length = $stream.Length
-        $buffer = New-Object byte[] $length
-        $read = 0
-        while ($read -lt $length) {
-            $n = $stream.Read($buffer, $read, $length - $read)
-            if ($n -le 0) { break }
-            $read += $n
-        }
-        $stream.Dispose()
-        $stream = $null
-        $after = (Get-Item -LiteralPath $Path).Length
-        if ($read -ne $length -or $after -ne $length) { return @{ Ok = $false } }
-        $hash = [Security.Cryptography.SHA256]::Create()
-        try {
-            $digest = ([BitConverter]::ToString($hash.ComputeHash($buffer))).Replace('-', '').ToLowerInvariant()
-        }
-        finally { $hash.Dispose() }
+        $digest = Get-SharedFileDigest -Path $Path -CapBytes $CapBytes
+        if ($null -eq $digest) { return @{ Ok = $false } }
         return @{
             Ok = $true
-            Length = [int64]$length
-            Sha256 = $digest
-            Entropy = (Get-ShannonEntropy $buffer)
-            Bytes = $buffer
+            Length = [int64]$digest.Length
+            Sha256 = $digest.Sha256
+            Entropy = $digest.Entropy
+            Bytes = $digest.Bytes
+            Truncated = [bool]$digest.Truncated
         }
     }
     catch {
         return @{ Ok = $false }
-    }
-    finally {
-        if ($null -ne $stream) { $stream.Dispose() }
     }
 }
 

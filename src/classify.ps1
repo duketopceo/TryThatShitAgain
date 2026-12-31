@@ -6,17 +6,10 @@ $script:TextExtensions = @('.js', '.mjs', '.cjs', '.json', '.html')
 
 function Get-ContentMarker {
     param([string]$Name, [byte[]]$Bytes)
-    $ext = [IO.Path]::GetExtension($Name).ToLowerInvariant()
-    if ($ext -in @('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.webp', '.ttf', '.otf', '.woff', '.woff2', '.pak')) {
-        return 'excluded'
-    }
+    Initialize-WatchScanNative
+    if ([WatchScanNative]::ExcludedExtension($Name)) { return 'excluded' }
     if ($null -eq $Bytes -or $Bytes.Length -lt 4) { return $null }
-    $head = ($Bytes[0..3] | ForEach-Object { $_.ToString('x2') }) -join ''
-    $magic = @(
-        '89504e47', 'ffd8ffe0', 'ffd8ffe1', 'ffd8ffdb', '47494638',
-        '774f4646', '774f4632', '00010000', '4f54544f'
-    )
-    if ($head -in $magic) { return 'excluded' }
+    if ([WatchScanNative]::ExcludedMagic($Bytes)) { return 'excluded' }
     return $null
 }
 
@@ -26,9 +19,8 @@ function Test-TextLike {
     $named = $ext -in $script:TextExtensions
     if (-not $named -and -not $AsarEntry) { return $false }
     if ($null -eq $Bytes) { return $false }
-    if ($Bytes -contains [byte]0) { return $false }
-    $text = [Text.Encoding]::UTF8.GetString($Bytes)
-    return $text -notmatch '[^\t\r\n\x20-\x7E]'
+    Initialize-WatchScanNative
+    return [WatchScanNative]::IsText($Bytes)
 }
 
 function Get-LoaderLiterals {
@@ -48,7 +40,8 @@ function Invoke-WatchClassify {
         [int64]$Length,
         $Prior,
         [bool]$FirstRootScan,
-        [bool]$AsarEntry
+        [bool]$AsarEntry,
+        [string]$Sha256
     )
     $marker = Get-ContentMarker -Name $Name -Bytes $Bytes
     $textLike = Test-TextLike -Name $Name -Bytes $Bytes -AsarEntry $AsarEntry
@@ -65,6 +58,7 @@ function Invoke-WatchClassify {
     if ($textLike) {
         $newLiterals = @(Get-LoaderLiterals -Text ([Text.Encoding]::UTF8.GetString($Bytes)) -Already $already)
     }
+    $currentHash = $(if (-not [string]::IsNullOrEmpty($Sha256)) { $Sha256 } else { Get-ContentHash $Bytes })
     $ext = [IO.Path]::GetExtension($Name).ToLowerInvariant()
     $extensionHit = $script:PayloadExtensions -contains $ext
     $entropyHit = ($Length -ge 256 -and $Entropy -ge 7.2)
@@ -74,7 +68,7 @@ function Invoke-WatchClassify {
     if (-not $FirstRootScan -and $marker -ne 'excluded') {
         if ($absent -and ($extensionHit -or $entropyHit)) { $hit = $true }
         elseif (($absent -or $known) -and $newLiterals.Count -gt 0) { $hit = $true }
-        elseif ($known -and $null -ne $priorHash -and $priorHash -ne (Get-ContentHash $Bytes) -and $newLiterals.Count -eq 0) { $log = $true }
+        elseif ($known -and $null -ne $priorHash -and $priorHash -ne $currentHash -and $newLiterals.Count -eq 0) { $log = $true }
     }
     $storedLiterals = @($already + $newLiterals | Select-Object -Unique)
     return @{
@@ -89,7 +83,6 @@ function Invoke-WatchClassify {
 
 function Get-ContentHash {
     param([byte[]]$Bytes)
-    $hash = [Security.Cryptography.SHA256]::Create()
-    try { return ([BitConverter]::ToString($hash.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
-    finally { $hash.Dispose() }
+    Initialize-WatchScanNative
+    return [WatchScanNative]::Sha256Hex($Bytes)
 }

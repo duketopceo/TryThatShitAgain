@@ -1,4 +1,4 @@
-param([string]$StoreRoot)
+﻿param([string]$StoreRoot)
 
 Set-StrictMode -Version Latest
 
@@ -23,7 +23,29 @@ public struct WatchFileInfo {
     public uint FileIndexHigh;
     public uint FileIndexLow;
 }
+[StructLayout(LayoutKind.Sequential)]
+public struct WatchUnicodeString {
+    public ushort Length;
+    public ushort MaximumLength;
+    public IntPtr Buffer;
+}
+[StructLayout(LayoutKind.Sequential)]
+public struct WatchObjectAttributes {
+    public int Length;
+    public IntPtr RootDirectory;
+    public IntPtr ObjectName;
+    public uint Attributes;
+    public IntPtr SecurityDescriptor;
+    public IntPtr SecurityQualityOfService;
+}
+[StructLayout(LayoutKind.Sequential)]
+public struct WatchIoStatus {
+    public IntPtr Status;
+    public IntPtr Information;
+}
 public static class WatchCollectorNative {
+    [DllImport("ntdll.dll")]
+    static extern int NtCreateFile(out IntPtr FileHandle, uint DesiredAccess, ref WatchObjectAttributes ObjectAttributes, out WatchIoStatus IoStatusBlock, IntPtr AllocationSize, uint FileAttributes, uint ShareAccess, uint CreateDisposition, uint CreateOptions, IntPtr EaBuffer, uint EaLength);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr templateFile);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -51,6 +73,54 @@ public static class WatchCollectorNative {
     const uint OpenExisting = 3;
     const uint ReparseAndBackup = 0x02200000;
     const uint ReparsePoint = 0x400;
+    const uint FileReadAttributesAccess = 0xA0;
+    const uint FileShareAll = 7;
+    const uint FileOpenDisposition = 1;
+    const uint FileOpenIfDisposition = 3;
+    const uint FileDirectoryFile = 0x1;
+    const uint FileNonDirectoryFile = 0x40;
+    const uint FileOpenReparsePoint = 0x00200000;
+    const uint FileOpenForBackupIntent = 0x00400000;
+    const uint ObjCaseInsensitive = 0x40;
+
+    static IntPtr OpenRelative(IntPtr root, string name, uint access, uint share, uint disposition, uint options, out int status) {
+        IntPtr buffer = Marshal.StringToHGlobalUni(name);
+        IntPtr nameBlock = IntPtr.Zero;
+        try {
+            WatchUnicodeString us = new WatchUnicodeString();
+            us.Length = (ushort)(name.Length * 2);
+            us.MaximumLength = (ushort)((name.Length + 1) * 2);
+            us.Buffer = buffer;
+            nameBlock = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WatchUnicodeString)));
+            Marshal.StructureToPtr(us, nameBlock, false);
+            WatchObjectAttributes oa = new WatchObjectAttributes();
+            oa.Length = Marshal.SizeOf(typeof(WatchObjectAttributes));
+            oa.RootDirectory = root;
+            oa.ObjectName = nameBlock;
+            oa.Attributes = ObjCaseInsensitive;
+            WatchIoStatus ios;
+            IntPtr handle;
+            status = NtCreateFile(out handle, access, ref oa, out ios, IntPtr.Zero, 0, share, disposition, options, IntPtr.Zero, 0);
+            if (status < 0) return new IntPtr(-1);
+            return handle;
+        }
+        finally {
+            if (nameBlock != IntPtr.Zero) Marshal.FreeHGlobal(nameBlock);
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    public static IntPtr OpenRoot(string drive, out int status) {
+        return OpenRelative(IntPtr.Zero, "\\??\\" + drive, 0x80, FileShareAll, FileOpenDisposition, FileDirectoryFile | FileOpenReparsePoint, out status);
+    }
+
+    public static IntPtr OpenChildDirectory(IntPtr parent, string name, out int status) {
+        return OpenRelative(parent, name, FileReadAttributesAccess, FileShareAll, FileOpenDisposition, FileDirectoryFile | FileOpenReparsePoint, out status);
+    }
+
+    public static IntPtr OpenNoteChild(IntPtr parent, string name, out int status) {
+        return OpenRelative(parent, name, FileAppendData | FileReadAttributesAccess | 0x100000, FileShareRead, FileOpenIfDisposition, FileNonDirectoryFile | FileOpenReparsePoint | 0x20, out status);
+    }
 
     public static IntPtr OpenForAppend(string path) {
         return CreateFileW(path, FileAppendData, FileShareRead, IntPtr.Zero, OpenAlways, ReparseAndBackup, IntPtr.Zero);
@@ -117,8 +187,10 @@ function ConvertTo-ImageIdentity {
     $parts = @($Path -split '\\')
     $kept = New-Object System.Collections.Generic.List[string]
     $removed = $false
-    foreach ($part in $parts) {
-        if (-not $removed -and $part -like 'app-*') { $removed = $true; continue }
+    $last = $parts.Count - 1
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $part = $parts[$i]
+        if (-not $removed -and $i -lt $last -and $part -like 'app-*') { $removed = $true; continue }
         $kept.Add($part)
     }
     return ($kept -join '\')
@@ -238,31 +310,44 @@ function Open-WatchNoteHandle {
     $full = [IO.Path]::GetFullPath($Path)
     $parent = Split-Path -Parent $full
     if ([string]::IsNullOrWhiteSpace($parent)) { throw [IO.IOException]::new('the note path has no parent folder') }
+    if ($parent.Length -lt 3 -or $parent[1] -ne ':') { throw [IO.IOException]::new("the note folder must be on a drive path: $parent") }
     if (-not (Test-Path -LiteralPath $parent)) { throw [IO.IOException]::new("the note folder is missing: $parent") }
-    $cursor = $parent.Substring(0, 3)
-    $rest = $parent.Substring(3) -split '\\'
-    foreach ($part in @($rest)) {
-        if ([string]::IsNullOrWhiteSpace($part)) { continue }
-        $cursor = Join-Path $cursor $part
-        $dir = [WatchCollectorNative]::OpenExistingPath($cursor)
-        if ($dir -eq [IntPtr]::new(-1) -or $dir -eq [IntPtr]::Zero) {
-            $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            throw [IO.IOException]::new("cannot open the note folder $cursor (win32 $code)")
+    $driveRoot = $parent.Substring(0, 3)
+    $parts = @($parent.Substring(3) -split '\\' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $leaf = Split-Path -Leaf $full
+    $parents = New-Object System.Collections.Generic.List[IntPtr]
+    $file = [IntPtr]::Zero
+    $failed = [IntPtr]::new(-1)
+    try {
+        $status = 0
+        $current = [WatchCollectorNative]::OpenRoot($driveRoot, [ref]$status)
+        if ($current -eq $failed -or $current -eq [IntPtr]::Zero) {
+            throw [IO.IOException]::new("cannot open the note drive $driveRoot (ntstatus 0x$($status.ToString('x8')))")
         }
-        $reparse = [WatchCollectorNative]::IsReparse($dir)
-        [WatchCollectorNative]::Close($dir)
-        if ($reparse) { return [IntPtr]::Zero }
+        $parents.Add($current)
+        if ([WatchCollectorNative]::IsReparse($current)) { return [IntPtr]::Zero }
+        foreach ($part in $parts) {
+            $next = [WatchCollectorNative]::OpenChildDirectory($current, $part, [ref]$status)
+            if ($next -eq $failed -or $next -eq [IntPtr]::Zero) {
+                throw [IO.IOException]::new("cannot open the note folder $part (ntstatus 0x$($status.ToString('x8')))")
+            }
+            $parents.Add($next)
+            if ([WatchCollectorNative]::IsReparse($next)) { return [IntPtr]::Zero }
+            $current = $next
+        }
+        $file = [WatchCollectorNative]::OpenNoteChild($current, $leaf, [ref]$status)
+        if ($file -eq $failed -or $file -eq [IntPtr]::Zero) {
+            throw [IO.IOException]::new("cannot open the note file $full for append (ntstatus 0x$($status.ToString('x8')))")
+        }
+        if ([WatchCollectorNative]::IsReparse($file)) { return [IntPtr]::Zero }
+        $handle = $file
+        $file = [IntPtr]::Zero
+        return $handle
     }
-    $handle = [WatchCollectorNative]::OpenForAppend($full)
-    if ($handle -eq [IntPtr]::new(-1) -or $handle -eq [IntPtr]::Zero) {
-        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        throw [IO.IOException]::new("cannot open the note file $full for append (win32 $code)")
+    finally {
+        if ($file -ne [IntPtr]::Zero -and $file -ne $failed) { [WatchCollectorNative]::Close($file) }
+        foreach ($dir in $parents) { [WatchCollectorNative]::Close($dir) }
     }
-    if ([WatchCollectorNative]::IsReparse($handle)) {
-        [WatchCollectorNative]::Close($handle)
-        return [IntPtr]::Zero
-    }
-    return $handle
 }
 
 function Add-WatchCollectorLine {
