@@ -79,3 +79,50 @@ Assert-True ($keyNames -contains 'assets\app-initial-AAA.js' -and $keyNames -con
 Invoke-WatchScan -StoreRoot $keyStore -Catalog $keyCatalog -Appx @{} -NpmRoot $keyStore | Out-Null
 $keyNotes = @(Get-WatchNotes $keyStore)
 Assert-Equal 0 @($keyNotes | Where-Object { $_.type -eq 'log' }).Count 'an unchanged rescan writes no log note'
+
+$script:TestCount++
+$nativeRoot = New-TestStore
+$nativeApp = Join-Path $nativeRoot 'app-1.2.3\resources'
+New-Item -ItemType Directory -Path $nativeApp -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $nativeApp 'app-initial-AAA.js'), 'one')
+[IO.File]::WriteAllText((Join-Path $nativeRoot 'app-1.2.3\loader.js'), 'two')
+[IO.File]::WriteAllText((Join-Path $nativeRoot 'plain.txt'), 'three')
+Initialize-WatchScanNative
+$inv = Get-Inventory -RootPath $nativeRoot -IsFile $false
+$walked = @(Get-ChildItem -LiteralPath $nativeRoot -Recurse -File | ForEach-Object { $_.FullName })
+Assert-Equal $walked.Count @($inv.Files).Count 'native inventory lists the same files as a recursive walk'
+$keysMatch = $true
+foreach ($f in @($inv.Files)) {
+    if ([WatchScanNative]::KeyFor($nativeRoot, $false, $f) -ne (ConvertTo-BaselineKey -RootPath $nativeRoot -FilePath $f -RootIsFile $false)) { $keysMatch = $false }
+}
+Assert-True $keysMatch 'native key matches ConvertTo-BaselineKey'
+$junctionTarget = New-TestStore
+[IO.File]::WriteAllText((Join-Path $junctionTarget 'hidden.txt'), 'four')
+New-Item -ItemType Junction -Path (Join-Path $nativeRoot 'link') -Target $junctionTarget | Out-Null
+$inv2 = Get-Inventory -RootPath $nativeRoot -IsFile $false
+Assert-Equal $walked.Count @($inv2.Files).Count 'native inventory skips junctions'
+
+$script:TestCount++
+$probeRoot = New-TestStore
+[IO.File]::WriteAllText((Join-Path $probeRoot 'loader.js'), "const a = 'wasm'; const b = 'Win32_BIOS';")
+[IO.File]::WriteAllBytes((Join-Path $probeRoot 'zeros.bin'), (New-Bytes 32 0))
+$probeNoise = New-Object byte[] 4096
+for ($i = 0; $i -lt $probeNoise.Length; $i++) { $probeNoise[$i] = [byte](($i * 73 + 19) % 256) }
+[IO.File]::WriteAllBytes((Join-Path $probeRoot 'noise.bin'), $probeNoise)
+[IO.File]::WriteAllBytes((Join-Path $probeRoot 'icon.png'), [byte[]](1, 2, 3, 4))
+[IO.File]::WriteAllBytes((Join-Path $probeRoot 'bad.js'), [byte[]](65, 200, 66))
+[IO.File]::WriteAllText((Join-Path $probeRoot 'plain.txt'), 'nothing here')
+$probeMatch = $true
+foreach ($name in @('loader.js', 'zeros.bin', 'noise.bin', 'icon.png', 'bad.js', 'plain.txt')) {
+    $p = Join-Path $probeRoot $name
+    $probe = [WatchScanNative]::ProbeOne($probeRoot, $false, $p, [int64]67108864)
+    $raw = [IO.File]::ReadAllBytes($p)
+    $ent = Get-ShannonEntropy $raw
+    $hash = Get-ContentHash $raw
+    $old = Invoke-WatchClassify -Name $probe.Name -Bytes $raw -Entropy $ent -Length ([int64]$raw.LongLength) -Prior $null -FirstRootScan:$false -AsarEntry:$false -Sha256 $hash
+    $new = Invoke-WatchClassifyProbe -Probe $probe -Prior $null -FirstRootScan:$false
+    if ([bool]$old.Hit -ne [bool]$new.Hit -or [bool]$old.Log -ne [bool]$new.Log) { $probeMatch = $false }
+    if ([string]$old.Marker -ne [string]$new.Marker -or [string]$old.StringScan -ne [string]$new.StringScan) { $probeMatch = $false }
+    if ((@($old.Literals) -join '|') -ne (@($new.Literals) -join '|')) { $probeMatch = $false }
+}
+Assert-True $probeMatch 'native probe classification matches the byte-array classifier'

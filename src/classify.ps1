@@ -32,6 +32,55 @@ function Get-LoaderLiterals {
     return $found
 }
 
+function Resolve-WatchClassified {
+    param(
+        $Marker,
+        [bool]$TextLike,
+        [string]$StringScan,
+        [bool]$ExtensionHit,
+        [double]$Entropy,
+        [int64]$Length,
+        $Prior,
+        [bool]$FirstRootScan,
+        [string]$CurrentHash,
+        [string[]]$AllLiterals
+    )
+    $already = @()
+    $priorHash = $null
+    $known = $false
+    if ($null -ne $Prior -and $Prior.state -eq 'baselined' -and -not [string]::IsNullOrWhiteSpace([string]$Prior.sha256)) {
+        $known = $true
+        $priorHash = [string]$Prior.sha256
+        if ($Prior.ContainsKey('literals') -and $null -ne $Prior.literals) { $already = @($Prior.literals) }
+    }
+    $newLiterals = @()
+    if ($null -ne $AllLiterals) {
+        foreach ($literal in $AllLiterals) {
+            if ($already -notcontains $literal) { $newLiterals += $literal }
+        }
+    }
+    $entropyHit = ($Length -ge 256 -and $Entropy -ge 7.2)
+    $absent = $null -eq $Prior
+    $hit = $false
+    $log = $false
+    if (-not $FirstRootScan -and $Marker -ne 'excluded') {
+        if ($absent -and ($ExtensionHit -or $entropyHit)) { $hit = $true }
+        elseif (($absent -or $known) -and $newLiterals.Count -gt 0) { $hit = $true }
+        elseif ($known -and $null -ne $priorHash -and $priorHash -ne $CurrentHash -and $newLiterals.Count -eq 0) { $log = $true }
+    }
+    $stored = New-Object System.Collections.Generic.List[string]
+    foreach ($literal in $already) { $stored.Add($literal) }
+    foreach ($literal in $newLiterals) { $stored.Add($literal) }
+    return @{
+        Hit = $hit
+        Log = $log
+        Marker = $Marker
+        StringScan = $StringScan
+        Literals = @($stored.ToArray())
+        NewLiterals = @($newLiterals)
+    }
+}
+
 function Invoke-WatchClassify {
     param(
         [string]$Name,
@@ -46,39 +95,22 @@ function Invoke-WatchClassify {
     $marker = Get-ContentMarker -Name $Name -Bytes $Bytes
     $textLike = Test-TextLike -Name $Name -Bytes $Bytes -AsarEntry $AsarEntry
     $stringScan = $(if ($textLike) { 'text' } elseif ($AsarEntry) { 'not-string-scannable' } else { 'skipped' })
-    $already = @()
-    $priorHash = $null
-    $known = $false
-    if ($null -ne $Prior -and $Prior.state -eq 'baselined' -and -not [string]::IsNullOrWhiteSpace([string]$Prior.sha256)) {
-        $known = $true
-        $priorHash = [string]$Prior.sha256
-        if ($Prior.ContainsKey('literals') -and $null -ne $Prior.literals) { $already = @($Prior.literals) }
-    }
-    $newLiterals = @()
+    $allLiterals = @()
     if ($textLike) {
-        $newLiterals = @(Get-LoaderLiterals -Text ([Text.Encoding]::UTF8.GetString($Bytes)) -Already $already)
+        $allLiterals = @(Get-LoaderLiterals -Text ([Text.Encoding]::UTF8.GetString($Bytes)) -Already @())
     }
     $currentHash = $(if (-not [string]::IsNullOrEmpty($Sha256)) { $Sha256 } else { Get-ContentHash $Bytes })
     $ext = [IO.Path]::GetExtension($Name).ToLowerInvariant()
     $extensionHit = $script:PayloadExtensions -contains $ext
-    $entropyHit = ($Length -ge 256 -and $Entropy -ge 7.2)
-    $absent = $null -eq $Prior
-    $hit = $false
-    $log = $false
-    if (-not $FirstRootScan -and $marker -ne 'excluded') {
-        if ($absent -and ($extensionHit -or $entropyHit)) { $hit = $true }
-        elseif (($absent -or $known) -and $newLiterals.Count -gt 0) { $hit = $true }
-        elseif ($known -and $null -ne $priorHash -and $priorHash -ne $currentHash -and $newLiterals.Count -eq 0) { $log = $true }
-    }
-    $storedLiterals = @($already + $newLiterals | Select-Object -Unique)
-    return @{
-        Hit = $hit
-        Log = $log
-        Marker = $marker
-        StringScan = $stringScan
-        Literals = $storedLiterals
-        NewLiterals = @($newLiterals)
-    }
+    return Resolve-WatchClassified -Marker $marker -TextLike $textLike -StringScan $stringScan -ExtensionHit $extensionHit -Entropy $Entropy -Length $Length -Prior $Prior -FirstRootScan:$FirstRootScan -CurrentHash $currentHash -AllLiterals $allLiterals
+}
+
+function Invoke-WatchClassifyProbe {
+    param($Probe, $Prior, [bool]$FirstRootScan)
+    $stringScan = $(if ($Probe.TextLike) { 'text' } else { 'skipped' })
+    $allLiterals = @()
+    if ($Probe.TextLike -and $null -ne $Probe.Literals) { $allLiterals = @($Probe.Literals) }
+    return Resolve-WatchClassified -Marker $Probe.Marker -TextLike ([bool]$Probe.TextLike) -StringScan $stringScan -ExtensionHit ([bool]$Probe.ExtensionHit) -Entropy ([double]$Probe.Entropy) -Length ([int64]$Probe.Length) -Prior $Prior -FirstRootScan:$FirstRootScan -CurrentHash ([string]$Probe.Sha256) -AllLiterals $allLiterals
 }
 
 function Get-ContentHash {

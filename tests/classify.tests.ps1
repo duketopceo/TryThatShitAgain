@@ -75,6 +75,38 @@ $round = @(Read-AsarEntries (New-AsarBytes @{ 'a.txt' = [byte[]](97, 98, 99) }))
 Assert-Equal 'abc' ([Text.Encoding]::ASCII.GetString($round[0].Bytes)) 'built asar round-trips'
 
 $script:TestCount++
+Initialize-WatchScanNative
+$asarNoise = New-Object byte[] 4096
+for ($i = 0; $i -lt $asarNoise.Length; $i++) { $asarNoise[$i] = [byte](($i * 71 + 13) % 256) }
+$asarBody = New-AsarBytes @{
+    'loader.js' = [Text.Encoding]::ASCII.GetBytes("/* wasm */`nconst bios = 'Win32_BIOS';`n")
+    'blob.bin' = $asarNoise
+    'icon.png' = [byte[]](1, 2, 3, 4)
+    'plain.txt' = [Text.Encoding]::ASCII.GetBytes('nothing here')
+}
+$oldEntries = Read-AsarEntries $asarBody
+$nativePrior = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
+$nativeEntries = [WatchScanNative]::ProbeAsar('x.asar', $asarBody, $nativePrior, $false)
+$asarMatch = ($oldEntries.Count -eq $nativeEntries.Count -and $oldEntries.Count -eq 4)
+if ($asarMatch) {
+    for ($i = 0; $i -lt $oldEntries.Count; $i++) {
+        $e = $oldEntries[$i]
+        $n = $nativeEntries[$i]
+        $ent = Get-ShannonEntropy $e.Bytes
+        $hash = Get-ContentHash $e.Bytes
+        $cl = Invoke-WatchClassify -Name $e.Name -Bytes $e.Bytes -Entropy $ent -Length ([int64]$e.Bytes.LongLength) -Prior $null -FirstRootScan:$false -AsarEntry:$true -Sha256 $hash
+        $expectKey = 'x.asar\' + ($e.Name -replace '/', '\')
+        if ($n.Key -ne $expectKey -or $n.Name -ne $e.Name -or $n.Sha256 -ne $hash) { $asarMatch = $false }
+        if ([string]$n.Marker -ne [string]$cl.Marker -or [string]$n.StringScan -ne [string]$cl.StringScan) { $asarMatch = $false }
+        if ([bool]$n.Hit -ne [bool]$cl.Hit -or [bool]$n.Log -ne [bool]$cl.Log) { $asarMatch = $false }
+        if ((@($n.Literals) -join '|') -ne (@($cl.Literals) -join '|')) { $asarMatch = $false }
+    }
+}
+$badAsar = [byte[]](0, 0, 0, 0, 255, 255, 255, 255, 1, 2, 3, 4, 5, 6, 7, 8)
+$badNative = [WatchScanNative]::ProbeAsar('x.asar', $badAsar, $null, $true)
+Assert-True ($asarMatch -and $null -eq $badNative) 'native asar classification matches the PowerShell path'
+
+$script:TestCount++
 $tree = New-TestStore
 $app = Join-Path $tree 'install\app-1.0.0\resources'
 New-Item -ItemType Directory -Path $app | Out-Null

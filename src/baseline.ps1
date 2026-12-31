@@ -20,8 +20,25 @@ function Initialize-WatchScanNative {
     if ('WatchScanNative' -as [type]) { return }
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
+public sealed class WatchAsarEntry {
+    public string Key;
+    public string Name;
+    public long Length;
+    public string Sha256;
+    public double Entropy;
+    public string Marker;
+    public string StringScan;
+    public string[] Literals;
+    public string[] NewLiterals;
+    public bool Hit;
+    public bool Log;
+}
 public sealed class WatchDigest {
     public long Length;
     public string Sha256;
@@ -29,7 +46,392 @@ public sealed class WatchDigest {
     public byte[] Bytes;
     public bool Truncated;
 }
+public sealed class WatchFileProbe {
+    public string Key;
+    public string Name;
+    public long Length;
+    public string Sha256;
+    public double Entropy;
+    public string Marker;
+    public bool TextLike;
+    public bool ExtensionHit;
+    public bool Truncated;
+    public bool IsAsar;
+    public string[] Literals;
+    public byte[] Bytes;
+}
 public static class WatchScanNative {
+    static readonly string[] ProbeLiterals = new string[] { "wasm", "WebAssembly", "MachineGuid", "Win32_BIOS", "Tbsi_", "GetAsyncKeyState", "BitLocker", "SecurityCenter2" };
+    static bool IsTextExtension(string ext) {
+        return ext == ".js" || ext == ".mjs" || ext == ".cjs" || ext == ".json" || ext == ".html";
+    }
+    static bool IsPayloadExtension(string ext) {
+        return ext == ".bin" || ext == ".wasm" || ext == ".node" || ext == ".dll" || ext == ".exe";
+    }
+    static bool KeepAllExtension(string ext) {
+        return ext == ".asar" || IsTextExtension(ext);
+    }
+    public static string KeyFor(string rootPath, bool rootIsFile, string filePath) {
+        if (rootIsFile) return Path.GetFileName(filePath);
+        string root = rootPath.TrimEnd('\\');
+        string rel = filePath.Substring(root.Length).TrimStart('\\');
+        string[] parts = rel.Split('\\');
+        StringBuilder sb = new StringBuilder();
+        bool removed = false;
+        int last = parts.Length - 1;
+        for (int i = 0; i < parts.Length; i++) {
+            if (!removed && i < last && parts[i].StartsWith("app-", StringComparison.OrdinalIgnoreCase)) { removed = true; continue; }
+            if (sb.Length > 0) sb.Append('\\');
+            sb.Append(parts[i]);
+        }
+        return sb.ToString();
+    }
+    static string ToExtended(string path) {
+        if (path.StartsWith("\\\\?\\")) return path;
+        if (path.StartsWith("\\\\")) return "\\\\?\\UNC\\" + path.Substring(2);
+        return "\\\\?\\" + path;
+    }
+    static string FromExtended(string path) {
+        if (path.StartsWith("\\\\?\\UNC\\")) return "\\\\" + path.Substring(8);
+        if (path.StartsWith("\\\\?\\")) return path.Substring(4);
+        return path;
+    }
+    public static string[] Inventory(string rootPath) {
+        System.Collections.Generic.List<string> files = new System.Collections.Generic.List<string>();
+        System.Collections.Generic.Stack<string> stack = new System.Collections.Generic.Stack<string>();
+        stack.Push(ToExtended(Path.GetFullPath(rootPath)));
+        while (stack.Count > 0) {
+            string dir = stack.Pop();
+            foreach (string child in Directory.EnumerateFileSystemEntries(dir)) {
+                FileAttributes attr = File.GetAttributes(child);
+                if ((attr & FileAttributes.ReparsePoint) != 0) continue;
+                if ((attr & FileAttributes.Directory) != 0) { stack.Push(child); }
+                else { files.Add(FromExtended(child)); }
+            }
+        }
+        return files.ToArray();
+    }
+    public static WatchFileProbe ProbeOne(string rootPath, bool rootIsFile, string filePath, long cap) {
+        try {
+            string key = KeyFor(rootPath, rootIsFile, filePath);
+            string ext = Path.GetExtension(key);
+            ext = (ext == null ? "" : ext.ToLowerInvariant());
+            bool isAsar = ext == ".asar";
+            WatchDigest d = Digest(filePath, cap, KeepAllExtension(ext));
+            if (d == null) return null;
+            WatchFileProbe p = new WatchFileProbe();
+            p.Key = key;
+            p.Name = key;
+            p.Length = d.Length;
+            p.Sha256 = d.Sha256;
+            p.Entropy = d.Entropy;
+            p.Truncated = d.Truncated;
+            p.IsAsar = isAsar;
+            byte[] bytes = d.Bytes;
+            if (isAsar) p.Bytes = bytes;
+            string marker = null;
+            if (ExcludedExtension(key)) marker = "excluded";
+            else if (bytes != null && bytes.Length >= 4 && ExcludedMagic(bytes)) marker = "excluded";
+            p.Marker = marker;
+            bool textLike = IsTextExtension(ext) && bytes != null && IsText(bytes);
+            p.TextLike = textLike;
+            p.ExtensionHit = IsPayloadExtension(ext);
+            System.Collections.Generic.List<string> lits = new System.Collections.Generic.List<string>();
+            if (textLike) {
+                string text = Encoding.UTF8.GetString(bytes);
+                for (int i = 0; i < ProbeLiterals.Length; i++) {
+                    if (text.Contains(ProbeLiterals[i])) lits.Add(ProbeLiterals[i]);
+                }
+            }
+            p.Literals = lits.ToArray();
+            return p;
+        }
+        catch {
+            return null;
+        }
+    }
+    public static WatchFileProbe[] ProbeFiles(string rootPath, bool rootIsFile, string[] paths, long cap) {
+        WatchFileProbe[] result = new WatchFileProbe[paths.Length];
+        if (paths.Length < 64) {
+            for (int i = 0; i < paths.Length; i++) {
+                result[i] = ProbeOne(rootPath, rootIsFile, paths[i], cap);
+            }
+            return result;
+        }
+        int workers = Math.Min(Environment.ProcessorCount, 8);
+        System.Threading.Tasks.Parallel.For(0, paths.Length, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = workers }, delegate(int i) {
+            result[i] = ProbeOne(rootPath, rootIsFile, paths[i], cap);
+        });
+        return result;
+    }
+    sealed class AsarJson {
+        readonly string s;
+        int i;
+        public AsarJson(string text) { s = text; i = 0; }
+        public object Parse() { Skip(); return Value(); }
+        void Skip() {
+            while (i < s.Length) {
+                char c = s[i];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
+                break;
+            }
+        }
+        Exception Bad() { return new FormatException("bad asar header"); }
+        object Value() {
+            Skip();
+            if (i >= s.Length) throw Bad();
+            char c = s[i];
+            if (c == '{') return Obj();
+            if (c == '[') return Arr();
+            if (c == '"') return Str();
+            if (c == 't') { Expect("true"); return true; }
+            if (c == 'f') { Expect("false"); return false; }
+            if (c == 'n') { Expect("null"); return null; }
+            return Num();
+        }
+        void Expect(string lit) {
+            if (i + lit.Length > s.Length || string.CompareOrdinal(s, i, lit, 0, lit.Length) != 0) throw Bad();
+            i += lit.Length;
+        }
+        Dictionary<string, object> Obj() {
+            Dictionary<string, object> d = new Dictionary<string, object>(StringComparer.Ordinal);
+            i++;
+            Skip();
+            if (i < s.Length && s[i] == '}') { i++; return d; }
+            while (true) {
+                Skip();
+                if (i >= s.Length || s[i] != '"') throw Bad();
+                string key = Str();
+                Skip();
+                if (i >= s.Length || s[i] != ':') throw Bad();
+                i++;
+                object v = Value();
+                d[key] = v;
+                Skip();
+                if (i >= s.Length) throw Bad();
+                if (s[i] == ',') { i++; continue; }
+                if (s[i] == '}') { i++; return d; }
+                throw Bad();
+            }
+        }
+        List<object> Arr() {
+            List<object> list = new List<object>();
+            i++;
+            Skip();
+            if (i < s.Length && s[i] == ']') { i++; return list; }
+            while (true) {
+                list.Add(Value());
+                Skip();
+                if (i >= s.Length) throw Bad();
+                if (s[i] == ',') { i++; continue; }
+                if (s[i] == ']') { i++; return list; }
+                throw Bad();
+            }
+        }
+        string Str() {
+            StringBuilder sb = new StringBuilder();
+            i++;
+            while (i < s.Length) {
+                char c = s[i++];
+                if (c == '"') return sb.ToString();
+                if (c != '\\') { sb.Append(c); continue; }
+                if (i >= s.Length) throw Bad();
+                char e = s[i++];
+                switch (e) {
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'u':
+                        if (i + 4 > s.Length) throw Bad();
+                        sb.Append((char)Convert.ToInt32(s.Substring(i, 4), 16));
+                        i += 4;
+                        break;
+                    default: throw Bad();
+                }
+            }
+            throw Bad();
+        }
+        object Num() {
+            int start = i;
+            if (i < s.Length && (s[i] == '-' || s[i] == '+')) i++;
+            while (i < s.Length) {
+                char c = s[i];
+                if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') { i++; continue; }
+                break;
+            }
+            if (i == start) throw Bad();
+            double d;
+            if (!double.TryParse(s.Substring(start, i - start), NumberStyles.Float, CultureInfo.InvariantCulture, out d)) throw Bad();
+            return d;
+        }
+    }
+    sealed class AsarPrior {
+        public bool Known;
+        public string Hash;
+        public string[] Literals;
+    }
+    static long AsarNumber(object v) {
+        if (v == null) throw new FormatException("number");
+        if (v is double) {
+            double d = (double)v;
+            if (double.IsNaN(d) || double.IsInfinity(d)) throw new FormatException("number");
+            return (long)Math.Truncate(d);
+        }
+        string str = v as string;
+        if (str == null) throw new FormatException("number");
+        long n;
+        if (!long.TryParse(str.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) throw new FormatException("number");
+        return n;
+    }
+    static string[] PriorLiterals(IDictionary prior) {
+        if (prior == null) return new string[0];
+        object val = prior["literals"];
+        if (val == null) return new string[0];
+        string one = val as string;
+        if (one != null) return new string[] { one };
+        IEnumerable en = val as IEnumerable;
+        if (en == null) return new string[0];
+        List<string> list = new List<string>();
+        foreach (object o in en) { if (o != null) list.Add(o.ToString()); }
+        return list.ToArray();
+    }
+    static void WalkAsarFiles(object node, string prefix, byte[] bytes, long dataAt, string keyPrefix, IDictionary prior, Dictionary<string, AsarPrior> emitted, bool firstRootScan, List<WatchAsarEntry> results) {
+        Dictionary<string, object> files = node as Dictionary<string, object>;
+        if (files == null) return;
+        foreach (KeyValuePair<string, object> kv in files) {
+            string name = prefix.Length > 0 ? prefix + "/" + kv.Key : kv.Key;
+            Dictionary<string, object> value = kv.Value as Dictionary<string, object>;
+            if (value == null) continue;
+            if (value.ContainsKey("files")) {
+                WalkAsarFiles(value["files"], name, bytes, dataAt, keyPrefix, prior, emitted, firstRootScan, results);
+                continue;
+            }
+            object sizeObj, offsetObj;
+            if (!value.TryGetValue("size", out sizeObj) || !value.TryGetValue("offset", out offsetObj)) continue;
+            if (sizeObj == null || offsetObj == null) continue;
+            long size = AsarNumber(sizeObj);
+            long offset = AsarNumber(offsetObj);
+            if (size < 0 || offset < 0) throw new FormatException("negative asar bounds");
+            if (dataAt + offset + size > (long)bytes.Length) throw new FormatException("asar entry out of bounds");
+            byte[] slice = new byte[size];
+            Array.Copy(bytes, dataAt + offset, slice, 0, size);
+            results.Add(ClassifyAsarEntry(keyPrefix, name, slice, prior, emitted, firstRootScan));
+        }
+    }
+    static WatchAsarEntry ClassifyAsarEntry(string keyPrefix, string name, byte[] bytes, IDictionary prior, Dictionary<string, AsarPrior> emitted, bool firstRootScan) {
+        string key = keyPrefix + "\\" + name.Replace('/', '\\');
+        string ext = Path.GetExtension(name);
+        ext = (ext == null ? "" : ext.ToLowerInvariant());
+        string marker = null;
+        if (ExcludedExtension(name)) marker = "excluded";
+        else if (bytes.Length >= 4 && ExcludedMagic(bytes)) marker = "excluded";
+        bool textLike = IsText(bytes);
+        string stringScan = textLike ? "text" : "not-string-scannable";
+        List<string> lits = new List<string>();
+        if (textLike) {
+            string text = Encoding.UTF8.GetString(bytes);
+            for (int i = 0; i < ProbeLiterals.Length; i++) {
+                if (text.Contains(ProbeLiterals[i])) lits.Add(ProbeLiterals[i]);
+            }
+        }
+        double entropy = Entropy(bytes);
+        string hash = Sha256Hex(bytes);
+        AsarPrior ap = null;
+        if (emitted.TryGetValue(key, out ap)) { }
+        else if (prior != null && prior.Contains(key)) {
+            object p = prior[key];
+            if (p != null) {
+                ap = new AsarPrior();
+                ap.Literals = new string[0];
+                IDictionary pd = p as IDictionary;
+                if (pd != null) {
+                    object st = pd["state"];
+                    string state = st == null ? "" : st.ToString();
+                    object sh = pd["sha256"];
+                    string sha = sh == null ? null : sh.ToString();
+                    bool hasSha = sha != null && !string.IsNullOrEmpty(sha) && sha.Trim().Length > 0;
+                    if (string.Equals(state, "baselined", StringComparison.OrdinalIgnoreCase) && hasSha) {
+                        ap.Known = true;
+                        ap.Hash = sha;
+                        ap.Literals = PriorLiterals(pd);
+                    }
+                }
+            }
+        }
+        bool known = ap != null && ap.Known;
+        string priorHash = known ? ap.Hash : null;
+        string[] already = known ? ap.Literals : new string[0];
+        List<string> newLits = new List<string>();
+        for (int i = 0; i < lits.Count; i++) {
+            bool found = false;
+            for (int j = 0; j < already.Length; j++) {
+                if (string.Equals(already[j], lits[i], StringComparison.OrdinalIgnoreCase)) { found = true; break; }
+            }
+            if (!found) newLits.Add(lits[i]);
+        }
+        bool entropyHit = bytes.Length >= 256 && entropy >= 7.2;
+        bool absent = ap == null;
+        bool extensionHit = IsPayloadExtension(ext);
+        bool hit = false;
+        bool log = false;
+        if (!firstRootScan && marker != "excluded") {
+            if (absent && (extensionHit || entropyHit)) hit = true;
+            else if ((absent || known) && newLits.Count > 0) hit = true;
+            else if (known && priorHash != null && !string.Equals(priorHash, hash, StringComparison.OrdinalIgnoreCase) && newLits.Count == 0) log = true;
+        }
+        List<string> stored = new List<string>();
+        for (int i = 0; i < already.Length; i++) stored.Add(already[i]);
+        for (int i = 0; i < newLits.Count; i++) stored.Add(newLits[i]);
+        WatchAsarEntry r = new WatchAsarEntry();
+        r.Key = key;
+        r.Name = name;
+        r.Length = bytes.Length;
+        r.Sha256 = hash;
+        r.Entropy = entropy;
+        r.Marker = marker;
+        r.StringScan = stringScan;
+        r.Literals = stored.ToArray();
+        r.NewLiterals = newLits.ToArray();
+        r.Hit = hit;
+        r.Log = log;
+        AsarPrior np = new AsarPrior();
+        np.Known = true;
+        np.Hash = hash;
+        np.Literals = r.Literals;
+        emitted[key] = np;
+        return r;
+    }
+    public static WatchAsarEntry[] ProbeAsar(string keyPrefix, byte[] bytes, IDictionary prior, bool firstRootScan) {
+        try {
+            if (bytes == null || bytes.Length < 16) return null;
+            uint headerLength = BitConverter.ToUInt32(bytes, 4);
+            int headerAt = 8;
+            if ((ulong)headerLength > (ulong)(bytes.Length - headerAt)) return null;
+            uint stringLength = BitConverter.ToUInt32(bytes, headerAt + 4);
+            int jsonAt = headerAt + 8;
+            if ((ulong)stringLength > (ulong)(bytes.Length - jsonAt)) return null;
+            string json = Encoding.UTF8.GetString(bytes, jsonAt, (int)stringLength);
+            long dataAt = (long)headerAt + (long)headerLength;
+            if (dataAt > (long)bytes.Length) return null;
+            object parsed = new AsarJson(json).Parse();
+            List<WatchAsarEntry> results = new List<WatchAsarEntry>();
+            Dictionary<string, object> header = parsed as Dictionary<string, object>;
+            if (header == null) return results.ToArray();
+            object filesObj;
+            if (!header.TryGetValue("files", out filesObj)) return results.ToArray();
+            Dictionary<string, AsarPrior> emitted = new Dictionary<string, AsarPrior>(StringComparer.OrdinalIgnoreCase);
+            WalkAsarFiles(filesObj, "", bytes, dataAt, keyPrefix, prior, emitted, firstRootScan, results);
+            return results.ToArray();
+        }
+        catch {
+            return null;
+        }
+    }
     public static double Entropy(byte[] bytes) {
         if (bytes == null || bytes.Length == 0) return 0.0;
         int[] counts = new int[256];
@@ -309,18 +711,8 @@ function Get-Inventory {
     if (-not (Test-Path -LiteralPath $RootPath)) { return @{ Status = 'unresolved'; Files = @() } }
     if (Test-ReparsePath $RootPath) { return @{ Status = 'unseen'; Files = @() } }
     try {
-        $files = [System.Collections.Generic.List[string]]::new()
-        $stack = [System.Collections.Generic.Stack[string]]::new()
-        $stack.Push((ConvertTo-ExtendedPath $RootPath))
-        while ($stack.Count -gt 0) {
-            $dir = $stack.Pop()
-            foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
-                $attr = [IO.File]::GetAttributes($child)
-                if ($attr -band [IO.FileAttributes]::ReparsePoint) { continue }
-                if ($attr -band [IO.FileAttributes]::Directory) { $stack.Push($child) }
-                else { $files.Add((ConvertFrom-ExtendedPath $child)) }
-            }
-        }
+        Initialize-WatchScanNative
+        $files = [WatchScanNative]::Inventory($RootPath)
         return @{ Status = 'ok'; Files = @($files) }
     }
     catch {

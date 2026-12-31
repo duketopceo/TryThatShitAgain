@@ -1,36 +1,11 @@
 Set-StrictMode -Version Latest
 
-function Copy-BaselineRecord {
-    param($Value)
-    $names = @($Value.PSObject.Properties.Name)
-    $sha = $null
-    if ($names -contains 'sha256' -and -not [string]::IsNullOrWhiteSpace([string]$Value.sha256)) {
-        $sha = [string]$Value.sha256
-    }
-    $length = $null
-    if ($names -contains 'length' -and $null -ne $Value.length) { $length = [int64]$Value.length }
-    $entropy = $null
-    if ($names -contains 'entropy' -and $null -ne $Value.entropy) { $entropy = [double]$Value.entropy }
-    $literals = @()
-    if ($names -contains 'literals' -and $null -ne $Value.literals) { $literals = @($Value.literals) }
-    $stringScan = $null
-    if ($names -contains 'stringScan' -and $null -ne $Value.stringScan) { $stringScan = [string]$Value.stringScan }
-    $marker = $null
-    if ($names -contains 'marker' -and -not [string]::IsNullOrWhiteSpace([string]$Value.marker)) { $marker = [string]$Value.marker }
-    return @{
-        state = [string]$Value.state
-        sha256 = $sha
-        length = $length
-        entropy = $entropy
-        literals = $literals
-        stringScan = $stringScan
-        marker = $marker
-    }
-}
-
 function New-ClassifiedRecord {
     param($Class, [byte[]]$Bytes, [double]$Entropy, [string]$Sha256, [int64]$Length)
-    if ($null -eq $Length -or $Length -le 0) { $Length = [int64]$Bytes.LongLength }
+    if ($null -eq $Length) {
+        if ($null -ne $Bytes) { $Length = [int64]$Bytes.LongLength } else { $Length = [int64]0 }
+    }
+    elseif ($Length -le 0 -and $null -ne $Bytes) { $Length = [int64]$Bytes.LongLength }
     return @{
         state = 'baselined'
         sha256 = $Sha256
@@ -44,11 +19,10 @@ function New-ClassifiedRecord {
 
 function Add-ClassifiedOutcome {
     param($Pending, $Class, [string]$Product, [string]$Path, [int64]$ByteCount, [double]$Entropy)
-    $time = (Get-Date).ToString('o')
     if ($Class.Hit) {
         $Pending.Add(@{
             type = 'hit'
-            time = $time
+            time = (Get-Date).ToString('o')
             product = $Product
             path = $Path
             bytes = $ByteCount
@@ -58,7 +32,7 @@ function Add-ClassifiedOutcome {
         return 1
     }
     if ($Class.Log) {
-        $Pending.Add(@{ type = 'log'; time = $time; path = $Path })
+        $Pending.Add(@{ type = 'log'; time = (Get-Date).ToString('o'); path = $Path })
     }
     return 0
 }
@@ -155,21 +129,40 @@ function Invoke-WatchScan {
                 continue
             }
             $firstRootScan = $null -eq $existing
-            $paths = [ordered]@{}
+            $paths = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
             if ($null -ne $existing -and $existing.PSObject.Properties.Name -contains 'paths' -and $null -ne $existing.paths) {
                 foreach ($prop in $existing.paths.PSObject.Properties) {
-                    $paths[$prop.Name] = Copy-BaselineRecord $prop.Value
+                    $vp = $prop.Value.PSObject.Properties
+                    $state = ''
+                    if ($null -ne $vp['state']) { $state = [string]$vp['state'].Value }
+                    $sha = $null
+                    if ($null -ne $vp['sha256'] -and -not [string]::IsNullOrWhiteSpace([string]$vp['sha256'].Value)) { $sha = [string]$vp['sha256'].Value }
+                    $length = $null
+                    if ($null -ne $vp['length'] -and $null -ne $vp['length'].Value) { $length = [int64]$vp['length'].Value }
+                    $entropy = $null
+                    if ($null -ne $vp['entropy'] -and $null -ne $vp['entropy'].Value) { $entropy = [double]$vp['entropy'].Value }
+                    $literals = @()
+                    if ($null -ne $vp['literals'] -and $null -ne $vp['literals'].Value) { $literals = @($vp['literals'].Value) }
+                    $stringScan = $null
+                    if ($null -ne $vp['stringScan'] -and $null -ne $vp['stringScan'].Value) { $stringScan = [string]$vp['stringScan'].Value }
+                    $marker = $null
+                    if ($null -ne $vp['marker'] -and -not [string]::IsNullOrWhiteSpace([string]$vp['marker'].Value)) { $marker = [string]$vp['marker'].Value }
+                    $paths[$prop.Name] = @{ state = $state; sha256 = $sha; length = $length; entropy = $entropy; literals = $literals; stringScan = $stringScan; marker = $marker }
                 }
             }
             $seen = New-Object 'System.Collections.Generic.HashSet[string]'
             $preserve = New-Object 'System.Collections.Generic.HashSet[string]'
             $pending = New-Object System.Collections.Generic.List[object]
-            foreach ($file in @($inventory.Files)) {
-                $key = ConvertTo-BaselineKey -RootPath $root.Path -FilePath $file -RootIsFile $root.IsFile
-                $isAsar = [IO.Path]::GetExtension($file).Equals('.asar', [StringComparison]::OrdinalIgnoreCase)
-                $read = Read-SharedBytes $file
-                if (-not $read.Ok) {
-                    if (-not $paths.Contains($key)) {
+            $fileList = @($inventory.Files)
+            $probes = @()
+            if ($fileList.Count -gt 0) {
+                $probes = [WatchScanNative]::ProbeFiles($root.Path, [bool]$root.IsFile, [string[]]$fileList, [int64]67108864)
+            }
+            for ($fileIndex = 0; $fileIndex -lt $fileList.Count; $fileIndex++) {
+                $probe = $probes[$fileIndex]
+                if ($null -eq $probe) {
+                    $key = [WatchScanNative]::KeyFor($root.Path, [bool]$root.IsFile, [string]$fileList[$fileIndex])
+                    if (-not $paths.ContainsKey($key)) {
                         $paths[$key] = @{
                             state = 'unseen'; sha256 = $null; length = $null; entropy = $null
                             literals = @(); stringScan = $null; marker = $null
@@ -178,30 +171,65 @@ function Invoke-WatchScan {
                     [void]$preserve.Add($key)
                     continue
                 }
-                if ($isAsar) {
-                    $entries = Read-AsarEntries $read.Bytes
+                $key = $probe.Key
+                if ($probe.IsAsar) {
+                    $entries = [WatchScanNative]::ProbeAsar([string]$key, $probe.Bytes, $paths, [bool]$firstRootScan)
+                    $probe.Bytes = $null
                     if ($null -eq $entries) {
                         [void]$preserve.Add($key)
                         continue
                     }
-                    foreach ($entry in @($entries)) {
-                        $entryKey = $key + '\' + ($entry.Name -replace '/', '\')
-                        [void]$seen.Add($entryKey)
-                        $entryEntropy = Get-ShannonEntropy $entry.Bytes
-                        $entryHash = Get-ContentHash $entry.Bytes
-                        $prior = $(if ($paths.Contains($entryKey)) { $paths[$entryKey] } else { $null })
-                        $class = Invoke-WatchClassify -Name $entry.Name -Bytes $entry.Bytes -Entropy $entryEntropy -Length ([int64]$entry.Bytes.LongLength) -Prior $prior -FirstRootScan:$firstRootScan -AsarEntry:$true -Sha256 $entryHash
-                        $paths[$entryKey] = New-ClassifiedRecord $class $entry.Bytes $entryEntropy $entryHash
-                        $hitCount += Add-ClassifiedOutcome $pending $class $root.Product $entryKey ([int64]$entry.Bytes.LongLength) $entryEntropy
+                    foreach ($entry in $entries) {
+                        [void]$seen.Add($entry.Key)
+                        if ($entry.Hit) {
+                            $pending.Add(@{
+                                type = 'hit'
+                                time = (Get-Date).ToString('o')
+                                product = $root.Product
+                                path = $entry.Key
+                                bytes = [int64]$entry.Length
+                                entropy = $entry.Entropy
+                                literals = @($entry.NewLiterals)
+                            })
+                            $hitCount++
+                        }
+                        elseif ($entry.Log) {
+                            $pending.Add(@{ type = 'log'; time = (Get-Date).ToString('o'); path = $entry.Key })
+                        }
+                        $paths[$entry.Key] = @{
+                            state = 'baselined'; sha256 = $entry.Sha256; length = [int64]$entry.Length; entropy = [double]$entry.Entropy
+                            literals = @($entry.Literals); stringScan = $entry.StringScan; marker = $entry.Marker
+                        }
                         $fileCount++
                     }
                     continue
                 }
                 [void]$seen.Add($key)
-                $prior = $(if ($paths.Contains($key)) { $paths[$key] } else { $null })
-                $class = Invoke-WatchClassify -Name $key -Bytes $read.Bytes -Entropy $read.Entropy -Length $read.Length -Prior $prior -FirstRootScan:$firstRootScan -AsarEntry:$false -Sha256 $read.Sha256
-                $paths[$key] = New-ClassifiedRecord $class $read.Bytes $read.Entropy $read.Sha256 $read.Length
-                $hitCount += Add-ClassifiedOutcome $pending $class $root.Product $key $read.Length $read.Entropy
+                $prior = $null
+                if ($paths.ContainsKey($key)) { $prior = $paths[$key] }
+                $probeLiterals = $probe.Literals
+                $simple = (-not $probe.ExtensionHit) -and ($null -eq $probeLiterals -or $probeLiterals.Length -eq 0) -and -not ($probe.Length -ge 256 -and $probe.Entropy -ge 7.2)
+                if ($simple) {
+                    $known = $false
+                    $already = @()
+                    if ($null -ne $prior -and $prior.state -eq 'baselined' -and -not [string]::IsNullOrWhiteSpace([string]$prior.sha256)) {
+                        $known = $true
+                        if ($prior.ContainsKey('literals') -and $null -ne $prior.literals) { $already = @($prior.literals) }
+                    }
+                    if (-not $firstRootScan -and $probe.Marker -ne 'excluded' -and $known -and ([string]$prior.sha256 -ne [string]$probe.Sha256)) {
+                        $pending.Add(@{ type = 'log'; time = (Get-Date).ToString('o'); path = $key })
+                    }
+                    $stringScan = $(if ($probe.TextLike) { 'text' } else { 'skipped' })
+                    $paths[$key] = @{
+                        state = 'baselined'; sha256 = $probe.Sha256; length = [int64]$probe.Length; entropy = [double]$probe.Entropy
+                        literals = $already; stringScan = $stringScan; marker = $probe.Marker
+                    }
+                    $fileCount++
+                    continue
+                }
+                $class = Invoke-WatchClassifyProbe -Probe $probe -Prior $prior -FirstRootScan:$firstRootScan
+                $paths[$key] = New-ClassifiedRecord $class $null $probe.Entropy $probe.Sha256 $probe.Length
+                $hitCount += Add-ClassifiedOutcome $pending $class $root.Product $key $probe.Length $probe.Entropy
                 $fileCount++
             }
             $stale = @()
