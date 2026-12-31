@@ -170,3 +170,69 @@ Initialize-WatchCollectorNative
 $privInstance = New-Object WatchTokenPrivileges
 $privSize = [Runtime.InteropServices.Marshal]::SizeOf($privInstance)
 Assert-Equal 16 $privSize 'the token privileges struct is packed to 16 bytes'
+
+$script:TestCount++
+$pkgRoot = New-TestStore
+$pkgResources = Join-Path $pkgRoot 'resources\app'
+New-Item -ItemType Directory -Path $pkgResources -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $pkgResources 'package.json'), '{"version":"1.0.0"}')
+$pkgStore = New-TestStore
+Invoke-PathScan $pkgStore $pkgRoot 'pkg' 'Pkg'
+$pkgBase = Join-Path $pkgStore 'baselines\pkg.json'
+$pkgFirst = Get-Content -LiteralPath $pkgBase -Raw | ConvertFrom-Json
+Assert-Equal '1.0.0' ([string]$pkgFirst.versionToken) 'a directory root reads package.json version'
+Assert-True ([string]::IsNullOrWhiteSpace([string]$pkgFirst.versionChangedAt)) 'the first package version opens no window'
+[IO.File]::WriteAllText((Join-Path $pkgResources 'package.json'), '{broken json')
+Invoke-PathScan $pkgStore $pkgRoot 'pkg' 'Pkg'
+$pkgCorrupt = Get-Content -LiteralPath $pkgBase -Raw | ConvertFrom-Json
+Assert-Equal '1.0.0' ([string]$pkgCorrupt.versionToken) 'a corrupt package.json keeps the old token'
+Assert-True ([string]::IsNullOrWhiteSpace([string]$pkgCorrupt.versionChangedAt)) 'a corrupt package.json opens no window'
+[IO.File]::WriteAllText((Join-Path $pkgResources 'package.json'), '{"version":"2.0.0"}')
+Start-Sleep -Milliseconds 30
+Invoke-PathScan $pkgStore $pkgRoot 'pkg' 'Pkg'
+$pkgSecond = Get-Content -LiteralPath $pkgBase -Raw | ConvertFrom-Json
+Assert-Equal '2.0.0' ([string]$pkgSecond.versionToken) 'a version bump replaces the token'
+Assert-True (-not [string]::IsNullOrWhiteSpace([string]$pkgSecond.versionChangedAt)) 'a version bump opens the window'
+$pkgPrev = ([datetimeoffset]::Parse([string]$pkgCorrupt.scannedAt)).UtcDateTime.ToString('o')
+$pkgWin = ([datetimeoffset]::Parse([string]$pkgSecond.versionWindowStart)).UtcDateTime.ToString('o')
+Assert-Equal $pkgPrev $pkgWin 'the window starts at the previous scan'
+$pkgBumpAt = ([datetimeoffset]::Parse([string]$pkgSecond.versionChangedAt)).UtcDateTime.ToString('o')
+[IO.File]::WriteAllText((Join-Path $pkgResources 'package.json'), '{broken json')
+Invoke-PathScan $pkgStore $pkgRoot 'pkg' 'Pkg'
+$pkgThird = Get-Content -LiteralPath $pkgBase -Raw | ConvertFrom-Json
+Assert-Equal '2.0.0' ([string]$pkgThird.versionToken) 'a corrupt package.json after a bump keeps the new token'
+Assert-Equal $pkgBumpAt ([datetimeoffset]::Parse([string]$pkgThird.versionChangedAt)).UtcDateTime.ToString('o') 'a corrupt package.json keeps the earlier change time'
+
+$script:TestCount++
+$leafParent = New-TestStore
+$leafOne = Join-Path $leafParent 'app-1.2.3'
+New-Item -ItemType Directory -Path $leafOne -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $leafOne 'keep.txt'), 'x')
+$leafStore = New-TestStore
+Invoke-PathScan $leafStore $leafOne 'leaf' 'Leaf'
+$leafBase = Join-Path $leafStore 'baselines\leaf.json'
+$leafFirst = Get-Content -LiteralPath $leafBase -Raw | ConvertFrom-Json
+Assert-Equal 'app-1.2.3' ([string]$leafFirst.versionToken) 'an app-* leaf is the version token'
+$leafTwo = Join-Path $leafParent 'app-4.5.6'
+New-Item -ItemType Directory -Path $leafTwo -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $leafTwo 'keep.txt'), 'x')
+Invoke-PathScan $leafStore $leafTwo 'leaf' 'Leaf'
+$leafSecond = Get-Content -LiteralPath $leafBase -Raw | ConvertFrom-Json
+Assert-Equal 'app-4.5.6' ([string]$leafSecond.versionToken) 'a renamed app-* leaf changes the token'
+Assert-True (-not [string]::IsNullOrWhiteSpace([string]$leafSecond.versionChangedAt)) 'a renamed app-* leaf opens the window'
+
+$script:TestCount++
+$appxDir = New-TestStore
+[IO.File]::WriteAllText((Join-Path $appxDir 'keep.txt'), 'x')
+$appxStore = New-TestStore
+$appxCatalog = @([pscustomobject]@{ Id = 'appx-fixture'; Product = 'AppxFixture'; Class = 'strict'; Kind = 'appx'; AppxName = 'ClaudeFixture' })
+$appxOne = @{ ClaudeFixture = @{ InstallLocation = $appxDir; Version = '19.1.0.0' } }
+Invoke-WatchScan -StoreRoot $appxStore -Catalog $appxCatalog -Appx $appxOne -NpmRoot $appxStore -ToastLauncher { param($Note) return 0 } -ProgramsDirectory $appxStore -ProcessElevated $false | Out-Null
+$appxBase = Join-Path $appxStore 'baselines\appx-fixture.json'
+$appxFirst = Get-Content -LiteralPath $appxBase -Raw | ConvertFrom-Json
+Assert-Equal '19.1.0.0' ([string]$appxFirst.versionToken) 'an Appx package uses its Version as the token'
+$appxTwo = @{ ClaudeFixture = @{ InstallLocation = $appxDir; Version = '20.3155.1.0' } }
+Invoke-WatchScan -StoreRoot $appxStore -Catalog $appxCatalog -Appx $appxTwo -NpmRoot $appxStore -ToastLauncher { param($Note) return 0 } -ProgramsDirectory $appxStore -ProcessElevated $false | Out-Null
+$appxSecond = Get-Content -LiteralPath $appxBase -Raw | ConvertFrom-Json
+Assert-Equal '20.3155.1.0' ([string]$appxSecond.versionToken) 'a new Appx version replaces the token'
+Assert-True (-not [string]::IsNullOrWhiteSpace([string]$appxSecond.versionChangedAt)) 'a new Appx version opens the window'
